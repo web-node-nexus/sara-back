@@ -11,6 +11,18 @@ const ALIAS = {
   'triple-pana-bulk': 'triple-pana',
   'half-sangam-a': 'half-sangam',
   'half-sangam-b': 'half-sangam',
+  'red-jodi': 'jodi',
+  'cycle-jodi': 'jodi',
+  'digit-based-jodi': 'jodi',
+  'jodi-family': 'jodi',
+  'odd-even': 'single-digit',
+  'sp-motor': 'single-pana',
+  'dp-motor': 'double-pana',
+  'sp-common': 'single-pana',
+  'dp-common': 'double-pana',
+  'pana-family': 'single-pana',
+  'sp-dp-tp': 'single-pana',
+  'two-digit-pana': 'double-pana',
 };
 
 function mapRow(r) {

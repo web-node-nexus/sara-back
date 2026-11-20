@@ -4,6 +4,8 @@ const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { getAppSettings, validateBidsPayload } = require('../../services/appSettings');
+const { validateBidNumbers } = require('../../services/bidNumberRules');
+const { nowMinutesIST } = require('../../utils/istTime');
 
 const router = express.Router();
 
@@ -64,6 +66,15 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
       });
     }
 
+    const numCheck = validateBidNumbers(body.gameId, body.bids);
+    if (!numCheck.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: numCheck.code,
+        message: numCheck.message,
+      });
+    }
+
     const total = body.bids.reduce((s, b) => s + b.points, 0);
 
     // Starline: open-only + reject after slot close / inactive
@@ -90,7 +101,7 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
           message: 'This Starline game is currently disabled',
         });
       }
-      const nowM = new Date().getHours() * 60 + new Date().getMinutes();
+      const nowM = nowMinutesIST();
       if (nowM >= Number(slots[0].closeMinutes)) {
         return res.status(400).json({
           ok: false,
@@ -124,7 +135,7 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
           message: 'This Jackpot game is currently disabled',
         });
       }
-      const nowM = new Date().getHours() * 60 + new Date().getMinutes();
+      const nowM = nowMinutesIST();
       if (nowM >= Number(slots[0].closeMinutes)) {
         return res.status(400).json({
           ok: false,

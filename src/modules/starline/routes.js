@@ -10,6 +10,7 @@ const router = express.Router();
 router.get('/slots', requireAuth, async (req, res, next) => {
   try {
     const today = todayStrIST();
+    const date = String(req.query.date || today).slice(0, 10);
     const nowM = nowMinutesIST();
     const slots = await query(
       `SELECT s.id, s.name, s.time_label AS timeLabel, s.close_minutes AS closeMinutes,
@@ -17,19 +18,19 @@ router.get('/slots', requireAuth, async (req, res, next) => {
               r.open_digit AS openDigit, r.result_display AS result, r.declared_at AS declaredAt
        FROM starline_slots s
        LEFT JOIN starline_results r
-         ON r.slot_id = s.id AND r.result_date = :today
+         ON r.slot_id = s.id AND r.result_date = :date
        WHERE s.is_active = 1
        ORDER BY s.sort_order ASC`,
-      { today }
+      { date }
     );
 
+    const isToday = date === today;
     const items = slots.map((s) => {
       const closeM = Number(s.closeMinutes);
       const hasResult = s.result != null && s.result !== '';
       let status = 'running';
       if (hasResult) status = 'result';
-      else if (nowM >= closeM + 5) status = 'closed';
-      else if (nowM >= closeM) status = 'closed';
+      else if (!isToday || nowM >= closeM) status = 'closed';
       return {
         id: s.id,
         name: s.name,
@@ -42,7 +43,7 @@ router.get('/slots', requireAuth, async (req, res, next) => {
       };
     });
 
-    res.json({ ok: true, items, date: today });
+    res.json({ ok: true, items, date });
   } catch (err) {
     next(err);
   }
@@ -62,6 +63,52 @@ router.get('/results', requireAuth, async (req, res, next) => {
        LIMIT ${limit}`
     );
     res.json({ ok: true, items: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Chart grid: slots as columns, dates as rows (last N days) */
+router.get('/chart', requireAuth, async (req, res, next) => {
+  try {
+    const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 90);
+    const slots = await query(
+      `SELECT id, name, time_label AS timeLabel, sort_order AS sortOrder
+       FROM starline_slots
+       WHERE is_active = 1
+       ORDER BY sort_order ASC`
+    );
+    const rows = await query(
+      `SELECT r.slot_id AS slotId,
+              DATE_FORMAT(r.result_date, '%Y-%m-%d') AS resultDate,
+              r.open_digit AS openDigit,
+              r.result_display AS result
+       FROM starline_results r
+       WHERE r.result_date >= DATE_SUB(CURDATE(), INTERVAL :days DAY)
+       ORDER BY r.result_date DESC, r.slot_id ASC`,
+      { days }
+    );
+    const byDate = {};
+    for (const r of rows) {
+      if (!byDate[r.resultDate]) byDate[r.resultDate] = {};
+      byDate[r.resultDate][r.slotId] = {
+        result: r.result || null,
+        openDigit: r.openDigit != null ? Number(r.openDigit) : null,
+      };
+    }
+    const today = todayStrIST();
+    if (!byDate[today]) byDate[today] = {};
+    const dates = Object.keys(byDate).sort((a, b) => (a < b ? 1 : -1));
+    res.json({
+      ok: true,
+      slots: slots.map((s) => ({
+        id: s.id,
+        name: s.name,
+        timeLabel: s.timeLabel,
+      })),
+      dates,
+      cells: byDate,
+    });
   } catch (err) {
     next(err);
   }

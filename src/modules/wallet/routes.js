@@ -18,18 +18,14 @@ const router = express.Router();
 
 router.get('/', requireAuth, async (req, res, next) => {
   try {
-    const cacheKey = `wallet:${req.user.id}`;
-    const cached = await cache.get(cacheKey);
-    if (cached) return res.json({ ok: true, ...cached, cached: true });
-
+    // Always read DB — admin credit/debit must show immediately (no stale cache).
     const rows = await query(
       `SELECT balance FROM wallets WHERE user_id = :userId LIMIT 1`,
       { userId: req.user.id }
     );
     const balance = rows[0] ? Number(rows[0].balance) : 0;
-    const payload = { balance };
-    await cache.set(cacheKey, payload, 15);
-    res.json({ ok: true, ...payload });
+    await cache.del(`wallet:${req.user.id}`);
+    res.json({ ok: true, balance });
   } catch (err) {
     next(err);
   }
