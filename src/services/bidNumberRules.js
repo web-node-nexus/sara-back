@@ -11,12 +11,15 @@ const SANGAM_FULL = /^\d{3}-\d{3}$/;
 const SANGAM_HALF_A = /^\d{3}-[0-9]$/;
 const SANGAM_HALF_B = /^[0-9]-\d{3}$/;
 
-function isSortedPana(p) {
+/** Chart order: digits ascending, with 0 written last (100, 550, 190). */
+function isChartPana(p) {
   if (!PANA.test(p)) return false;
-  const a = p[0],
-    b = p[1],
-    c = p[2];
-  return a <= b && b <= c;
+  const rank = (d) => (d === '0' ? 10 : Number(d));
+  const canon = p
+    .split('')
+    .sort((a, b) => rank(a) - rank(b))
+    .join('');
+  return p === canon;
 }
 
 function validateOne(gameId, number) {
@@ -49,7 +52,7 @@ function validateOne(gameId, number) {
     case 'pana-family':
     case 'sp-dp-tp':
     case 'two-digit-pana':
-      return isSortedPana(n) ? null : 'Pana must be a 3-digit ascending code';
+      return isChartPana(n) ? null : 'Pana must be in chart order';
     case 'full-sangam':
       return SANGAM_FULL.test(n)
         ? null

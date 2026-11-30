@@ -162,6 +162,23 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
         `UPDATE wallets SET balance = :balance, version = version + 1 WHERE user_id = :userId`,
         { balance, userId: req.user.id }
       );
+      const line = String(body.marketId || '').startsWith('starline-')
+        ? 'starline'
+        : String(body.marketId || '').startsWith('jackpot-')
+          ? 'jackpot'
+          : 'main';
+      const session =
+        body.bids[0]?.session === 'close' ? 'close' : 'open';
+      const numbers = body.bids.map((b) => b.number).join(',');
+      const note = [
+        '#bid',
+        String(body.marketName || '').replace(/\|/g, '/'),
+        String(body.gameName || '').replace(/\|/g, '/'),
+        session,
+        numbers,
+        line,
+      ].join('|');
+
       await conn.execute(
         `INSERT INTO wallet_ledger
           (user_id, type, amount, balance_after, note, ref_type)
@@ -170,7 +187,7 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
           userId: req.user.id,
           amount: total,
           balanceAfter: balance,
-          note: `${body.gameName} · ${body.bids.length} bids`,
+          note,
         }
       );
 
