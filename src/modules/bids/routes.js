@@ -5,6 +5,7 @@ const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { getAppSettings, validateBidsPayload } = require('../../services/appSettings');
 const { validateBidNumbers } = require('../../services/bidNumberRules');
+const { buildBidLedgerNote } = require('../../services/bidLedgerNote');
 const { nowMinutesIST } = require('../../utils/istTime');
 
 const router = express.Router();
@@ -169,15 +170,13 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
           : 'main';
       const session =
         body.bids[0]?.session === 'close' ? 'close' : 'open';
-      const numbers = body.bids.map((b) => b.number).join(',');
-      const note = [
-        '#bid',
-        String(body.marketName || '').replace(/\|/g, '/'),
-        String(body.gameName || '').replace(/\|/g, '/'),
+      const note = buildBidLedgerNote({
+        marketName: body.marketName,
+        gameName: body.gameName,
         session,
-        numbers,
+        numbers: body.bids.map((b) => b.number),
         line,
-      ].join('|');
+      });
 
       await conn.execute(
         `INSERT INTO wallet_ledger
