@@ -22,6 +22,7 @@ function bidAnks(gameId, number) {
     return [];
   }
   if (gameId === 'odd-even') {
+    if (/^\d$/.test(n)) return [Number(n)];
     const odd = n.toLowerCase() === 'odd';
     const even = n.toLowerCase() === 'even';
     if (!odd && !even) return [];
@@ -53,6 +54,7 @@ function isWinningBid(gameId, number, openDigit) {
     return Number(n) === openDigit;
   }
   if (gameId === 'odd-even') {
+    if (/^\d$/.test(n)) return Number(n) === openDigit;
     const odd = openDigit % 2 === 1;
     return (
       (n.toLowerCase() === 'odd' && odd) ||

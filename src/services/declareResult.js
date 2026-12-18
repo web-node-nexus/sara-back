@@ -15,6 +15,7 @@ const {
   parseMatkaResult,
   formatOpenResult,
 } = require('../utils/matkaResult');
+const { settleSangamBids } = require('./settleSangamBids');
 
 /**
  * @returns {{ ok: boolean, notified: boolean, result: string|null, kind: string }}
@@ -109,6 +110,22 @@ async function declareMarketResult({
     });
   }
 
+  let sangamSettle = null;
+  try {
+    const finalResult = dailyOut?.result || resultVal;
+    const parsed = parseMatkaResult(finalResult);
+    if (parsed.hasOpen && parsed.hasClose) {
+      sangamSettle = await settleSangamBids({
+        marketId,
+        marketName: name,
+        result: finalResult,
+        resultDate: dailyOut?.resultDate || todayIst,
+      });
+    }
+  } catch (err) {
+    console.error('[declareResult] sangam settle failed', err);
+  }
+
   return {
     ok: true,
     notified: shouldNotify,
@@ -118,6 +135,7 @@ async function declareMarketResult({
     source,
     marketId,
     marketName: name,
+    sangamSettle,
     session,
     parsed: parseMatkaResult(dailyOut?.result || resultVal),
   };

@@ -17,8 +17,8 @@ const GAMES = [
   { id: 'double-pana-bulk', name: 'Double Pana Bulk', icon: 'bulk', tint: '#7F8C8D' },
   { id: 'triple-pana', name: 'Triple Pana', icon: 'triple-pana', tint: '#8E44AD' },
   { id: 'full-sangam', name: 'Full Sangam', icon: 'full-sangam', tint: '#E67E22' },
-  { id: 'half-sangam-a', name: 'Half Sangam (A)', icon: 'half-sangam', tint: '#C0399B' },
-  { id: 'half-sangam-b', name: 'Half Sangam (B)', icon: 'half-sangam', tint: '#E74C3C' },
+  { id: 'half-sangam-a', name: 'Half Sangam (A)', icon: 'half-sangam', tint: '#C0399B' }, // Open Dig + Close Pana
+  { id: 'half-sangam-b', name: 'Half Sangam (B)', icon: 'half-sangam', tint: '#E74C3C' }, // Open Pana + Close Dig
   { id: 'pana-family', name: 'Pana Family', icon: 'pana-family', tint: '#1ABC9C' },
   { id: 'sp-dp-tp', name: 'SP DP TP', icon: 'triple-pana', tint: '#16A085' },
   { id: 'two-digit-pana', name: 'Two Digit Pana', icon: 'two-digit-pana', tint: '#A8E610' },

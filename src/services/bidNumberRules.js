@@ -7,9 +7,11 @@ const SINGLE = /^[0-9]$/;
 const JODI = /^\d{2}$/;
 const PANA = /^\d{3}$/;
 const ODD_EVEN = /^(odd|even)$/i;
-const SANGAM_FULL = /^\d{3}-\d{3}$/;
-const SANGAM_HALF_A = /^\d{3}-[0-9]$/;
-const SANGAM_HALF_B = /^[0-9]-\d{3}$/;
+const {
+  validateFullSangamNumber,
+  validateHalfSangamANumber,
+  validateHalfSangamBNumber,
+} = require('./sangamRules');
 
 /** Chart order: digits ascending, with 0 written last (100, 550, 190). */
 function isChartPana(p) {
@@ -31,7 +33,10 @@ function validateOne(gameId, number) {
         ? null
         : 'Single digit must be 0–9';
     case 'odd-even':
-      return ODD_EVEN.test(n) ? null : 'Odd Even must be odd or even';
+      // UI expands Odd/Even into digit bids 1,3,5,7,9 / 0,2,4,6,8
+      return SINGLE.test(n) || ODD_EVEN.test(n)
+        ? null
+        : 'Odd Even must be digit 0–9 (or odd/even)';
     case 'jodi':
     case 'jodi-bulk':
     case 'red-jodi':
@@ -51,20 +56,18 @@ function validateOne(gameId, number) {
     case 'dp-common':
     case 'pana-family':
     case 'sp-dp-tp':
-    case 'two-digit-pana':
       return isChartPana(n) ? null : 'Pana must be in chart order';
+    case 'two-digit-pana':
+      // UI expands digit-pair (e.g. 10) into SP/DP bids that contain both digits
+      return isChartPana(n)
+        ? null
+        : 'Two Digit Pana bid must be a chart pana';
     case 'full-sangam':
-      return SANGAM_FULL.test(n)
-        ? null
-        : 'Full Sangam format: openPana-closePana';
+      return validateFullSangamNumber(n);
     case 'half-sangam-a':
-      return SANGAM_HALF_A.test(n)
-        ? null
-        : 'Half Sangam (A) format: openPana-closeDigit';
+      return validateHalfSangamANumber(n);
     case 'half-sangam-b':
-      return SANGAM_HALF_B.test(n)
-        ? null
-        : 'Half Sangam (B) format: openDigit-closePana';
+      return validateHalfSangamBNumber(n);
     case 'double-digit':
       return JODI.test(n) ? null : 'Double digit must be 00–99';
     default:
