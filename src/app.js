@@ -37,6 +37,9 @@ const devicesRoutes = require('./modules/devices/routes');
 
 function createApp() {
   const app = express();
+  // Requests arrive through nginx on this host; read the real client IP from
+  // it so rate limits apply per user. Direct clients cannot spoof the header.
+  app.set('trust proxy', 'loopback');
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cors());
   app.use(morgan('dev'));
