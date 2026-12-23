@@ -58,7 +58,7 @@ function validateOne(gameId, number) {
     case 'sp-dp-tp':
       return isChartPana(n) ? null : 'Pana must be in chart order';
     case 'two-digit-pana':
-      // UI expands digit-pair (e.g. 10) into SP/DP bids that contain both digits
+      // UI expands digit-pair (e.g. 10) into SP/DP/TP bids that contain both digits
       return isChartPana(n)
         ? null
         : 'Two Digit Pana bid must be a chart pana';

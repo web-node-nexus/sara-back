@@ -9,13 +9,19 @@ const {
   notifyResultToAllPlayersAsync,
   detectResultKind,
 } = require('./pushNotifications');
-const { istDateString, istDayBounds, toMysqlDatetime } = require('../utils/istDate');
+const {
+  istDateString,
+  marketGameDateString,
+  marketGameDayBounds,
+  isSlotMarketId,
+  toMysqlDatetime,
+} = require('../utils/istDate');
 const {
   mergeOpenClose,
   parseMatkaResult,
   formatOpenResult,
 } = require('../utils/matkaResult');
-const { settleSangamBids } = require('./settleSangamBids');
+const { settleMarketBids } = require('./settleMarketBids');
 
 /**
  * @returns {{ ok: boolean, notified: boolean, result: string|null, kind: string }}
@@ -39,7 +45,9 @@ async function declareMarketResult({
     throw err;
   }
 
-  const date = resultDate || istDateString();
+  const date =
+    resultDate ||
+    (isSlotMarketId(marketId) ? istDateString() : marketGameDateString());
   let resultVal = incoming;
   if (session === 'open' || session === 'close') {
     const daily = await query(
@@ -75,7 +83,9 @@ async function declareMarketResult({
   }
 
   const kind = detectResultKind({ marketId, marketName: name });
-  const todayIst = date || istDateString();
+  const todayIst = isSlotMarketId(marketId)
+    ? istDateString()
+    : marketGameDateString();
 
   const dailyOut = await upsertMarketDaily({
     marketId,
@@ -84,10 +94,10 @@ async function declareMarketResult({
     closeTime: close,
     scrapeTiming: scrapeTiming || null,
     result: resultVal,
-    resultDate: todayIst,
+    resultDate: date,
   });
 
-  if (todayIst === istDateString()) {
+  if (date === todayIst) {
     await query(
       `UPDATE markets
        SET result = :result,
@@ -110,20 +120,16 @@ async function declareMarketResult({
     });
   }
 
-  let sangamSettle = null;
+  let settle = null;
   try {
-    const finalResult = dailyOut?.result || resultVal;
-    const parsed = parseMatkaResult(finalResult);
-    if (parsed.hasOpen && parsed.hasClose) {
-      sangamSettle = await settleSangamBids({
-        marketId,
-        marketName: name,
-        result: finalResult,
-        resultDate: dailyOut?.resultDate || todayIst,
-      });
-    }
+    settle = await settleMarketBids({
+      marketId,
+      marketName: name,
+      result: dailyOut?.result || resultVal,
+      resultDate: dailyOut?.resultDate || date,
+    });
   } catch (err) {
-    console.error('[declareResult] sangam settle failed', err);
+    console.error('[declareResult] settle failed', err);
   }
 
   return {
@@ -135,14 +141,17 @@ async function declareMarketResult({
     source,
     marketId,
     marketName: name,
-    sangamSettle,
+    settle,
+    sangamSettle: settle,
     session,
     parsed: parseMatkaResult(dailyOut?.result || resultVal),
   };
 }
 
 async function reverseMarketResult({ marketId, session, resultDate }) {
-  const date = resultDate || istDateString();
+  const date =
+    resultDate ||
+    (isSlotMarketId(marketId) ? istDateString() : marketGameDateString());
   const sess = session === 'open' ? 'open' : 'close';
 
   const markets = await query(
@@ -190,13 +199,27 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
     throw err;
   }
 
-  const { start, end } = istDayBounds(date);
+  const { start, end } = isSlotMarketId(marketId)
+    ? require('../utils/istDate').istDayBounds(date)
+    : marketGameDayBounds(date);
   const startSql = toMysqlDatetime(start);
   const endSql = toMysqlDatetime(end);
   const sessionSql =
     sess === 'close'
-      ? `AND b.session = 'close'`
-      : `AND (b.session = 'open' OR b.session IS NULL)`;
+      ? `AND (
+           b.session = 'close'
+           OR b.game_id IN (
+             'jodi','jodi-bulk','jodi-family','red-jodi','cycle-jodi',
+             'digit-based-jodi','double-digit',
+             'full-sangam','half-sangam-a','half-sangam-b'
+           )
+         )`
+      : `AND (b.session = 'open' OR b.session IS NULL)
+         AND b.game_id NOT IN (
+           'jodi','jodi-bulk','jodi-family','red-jodi','cycle-jodi',
+           'digit-based-jodi','double-digit',
+           'full-sangam','half-sangam-a','half-sangam-b'
+         )`;
 
   const out = await withTransaction(async (conn) => {
     const [bids] = await conn.execute(
@@ -278,7 +301,10 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
       }
     );
 
-    if (date === istDateString()) {
+    const liveDate = isSlotMarketId(marketId)
+      ? istDateString()
+      : marketGameDateString();
+    if (date === liveDate) {
       await conn.execute(
         `UPDATE markets SET result = :result, result_updated_at = NOW() WHERE id = :id`,
         { id: marketId, result: nextResult }

@@ -15,8 +15,14 @@ const cheerio = require('cheerio');
 const { query } = require('../config/db');
 const cache = require('../config/redis');
 const { config } = require('../config/env');
-const { upsertMarketDaily } = require('../services/marketDaily');
-const { istDateString } = require('../utils/istDate');
+const { upsertMarketDaily, isDeclaredResult } = require('../services/marketDaily');
+const {
+  marketGameDateString,
+  shiftIstDate,
+} = require('../utils/istDate');
+const { parseMatkaResult } = require('../utils/matkaResult');
+const { resetLiveMarketsIfDue } = require('./resetMarkets');
+const { settleMarketBids } = require('../services/settleMarketBids');
 const {
   notifyResultToAllPlayersAsync,
   detectResultKind,
@@ -172,7 +178,46 @@ function extractWithRegex(html) {
   return markets;
 }
 
+function normalizeResult(result) {
+  return String(result || '')
+    .replace(/\s+/g, '')
+    .replace(/–/g, '-')
+    .toLowerCase();
+}
+
+/** Yesterday's full result still on the scrape site after 02:00 reset. */
+async function isStalePreviousDayResult(marketId, scrapedResult, gameDate) {
+  if (!isDeclaredResult(scrapedResult)) return false;
+  const parsed = parseMatkaResult(scrapedResult);
+  if (!parsed.hasClose) return false;
+
+  const today = await query(
+    `SELECT result, result_declared AS declared
+     FROM market_daily
+     WHERE market_id = :id AND result_date = :date
+     LIMIT 1`,
+    { id: marketId, date: gameDate }
+  );
+  if (Number(today[0]?.declared) === 1) return false;
+
+  const prevDate = shiftIstDate(gameDate, -1);
+  const prev = await query(
+    `SELECT result FROM market_daily
+     WHERE market_id = :id AND result_date = :date AND result_declared = 1
+     LIMIT 1`,
+    { id: marketId, date: prevDate }
+  );
+  if (!prev[0]?.result) return false;
+  return normalizeResult(prev[0].result) === normalizeResult(scrapedResult);
+}
+
 async function scrapeAndStore() {
+  try {
+    await resetLiveMarketsIfDue();
+  } catch (err) {
+    console.error('[scraper] Reset check failed:', err.message);
+  }
+
   const url = config.scrapeUrl;
   if (!url) {
     console.warn('[scraper] SCRAPE_URL not set — skipping run');
@@ -229,7 +274,7 @@ async function scrapeAndStore() {
   const scrapedIds = [];
   let upserted = 0;
   let dailyUpserts = 0;
-  const todayIst = istDateString();
+  const todayIst = marketGameDateString();
   const appSettings = await getAppSettings();
 
   for (let i = 0; i < rows.length; i++) {
@@ -239,7 +284,10 @@ async function scrapeAndStore() {
 
     const resultVal = (row.result || '').trim() || null;
     const allowAutoResult = canAutoResultForMarket(appSettings, row.market, id);
-    const effectiveResult = allowAutoResult ? resultVal : null;
+    const stale = allowAutoResult
+      ? await isStalePreviousDayResult(id, resultVal, todayIst)
+      : false;
+    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
     const { openTime, closeTime } = parseOpenClose(row.timing);
     const openSql = openTime || '10:00:00';
     const closeSql = closeTime || '23:00:00';
@@ -282,14 +330,27 @@ async function scrapeAndStore() {
         });
       }
 
+      if (dailyOut?.declared && dailyOut.result) {
+        try {
+          await settleMarketBids({
+            marketId: id,
+            marketName: row.market.trim(),
+            result: dailyOut.result,
+            resultDate: dailyOut.resultDate || todayIst,
+          });
+        } catch (settleErr) {
+          console.error(`[scraper] Settle failed for ${id}:`, settleErr.message);
+        }
+      }
+
       // Seed markets: refresh live result only — keep source & schedule
       if (src === 'seed') {
-        if (effectiveResult || row.timing) {
+        if (effectiveResult || row.timing || stale) {
           await query(
             `UPDATE markets
-             SET result = COALESCE(:result, result),
+             SET result = IF(:stale = 1, NULL, COALESCE(:result, result)),
                  scrape_timing = COALESCE(:timing, scrape_timing),
-                 result_updated_at = IF(:result IS NOT NULL, :now, result_updated_at),
+                 result_updated_at = IF(:result IS NOT NULL, :now, IF(:stale = 1, NULL, result_updated_at)),
                  open_time = IF(:hasTimes = 1, :openTime, open_time),
                  close_time = IF(:hasTimes = 1, :closeTime, close_time)
                WHERE id = :id AND source = 'seed'`,
@@ -301,6 +362,7 @@ async function scrapeAndStore() {
               openTime: openSql,
               closeTime: closeSql,
               hasTimes: openTime && closeTime ? 1 : 0,
+              stale: stale ? 1 : 0,
             }
           );
         }
@@ -321,9 +383,9 @@ async function scrapeAndStore() {
            name = VALUES(name),
            source = 'scrape',
            sort_order = VALUES(sort_order),
-           result = VALUES(result),
+           result = IF(:stale = 1, NULL, VALUES(result)),
            scrape_timing = VALUES(scrape_timing),
-           result_updated_at = VALUES(result_updated_at),
+           result_updated_at = IF(:stale = 1, NULL, VALUES(result_updated_at)),
            open_time = IF(:hasTimes = 1, VALUES(open_time), open_time),
            close_time = IF(:hasTimes = 1, VALUES(close_time), close_time)`,
         {
@@ -336,6 +398,7 @@ async function scrapeAndStore() {
           timing: row.timing || null,
           now,
           hasTimes: openTime && closeTime ? 1 : 0,
+          stale: stale ? 1 : 0,
         }
       );
       upserted++;

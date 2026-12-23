@@ -2,38 +2,40 @@ const express = require('express');
 const { query } = require('../../config/db');
 const { requireAuth } = require('../../middleware/auth');
 const cache = require('../../config/redis');
-const { istDateString } = require('../../utils/istDate');
+const {
+  marketGameDateString,
+  istWeekdayKey,
+} = require('../../utils/istDate');
 
 const router = express.Router();
 
 const GAMES = [
-  { id: 'single-digit', name: 'Single Digit', icon: 'single-digit', tint: '#3DDC84' },
-  { id: 'single-digit-bulk', name: 'Single Digit Bulk', icon: 'bulk', tint: '#E85D5D' },
-  { id: 'jodi', name: 'Jodi', icon: 'jodi', tint: '#5DADE2' },
-  { id: 'jodi-bulk', name: 'Jodi Bulk', icon: 'bulk', tint: '#2E86C1' },
-  { id: 'single-pana', name: 'Single Pana', icon: 'single-pana', tint: '#E8A838' },
-  { id: 'single-pana-bulk', name: 'Single Pana Bulk', icon: 'bulk', tint: '#9B59B6' },
-  { id: 'double-pana', name: 'Double Pana', icon: 'double-pana', tint: '#B8923A' },
-  { id: 'double-pana-bulk', name: 'Double Pana Bulk', icon: 'bulk', tint: '#7F8C8D' },
-  { id: 'triple-pana', name: 'Triple Pana', icon: 'triple-pana', tint: '#8E44AD' },
-  { id: 'full-sangam', name: 'Full Sangam', icon: 'full-sangam', tint: '#E67E22' },
-  { id: 'half-sangam-a', name: 'Half Sangam (A)', icon: 'half-sangam', tint: '#C0399B' }, // Open Dig + Close Pana
-  { id: 'half-sangam-b', name: 'Half Sangam (B)', icon: 'half-sangam', tint: '#E74C3C' }, // Open Pana + Close Dig
-  { id: 'pana-family', name: 'Pana Family', icon: 'pana-family', tint: '#1ABC9C' },
-  { id: 'sp-dp-tp', name: 'SP DP TP', icon: 'triple-pana', tint: '#16A085' },
-  { id: 'two-digit-pana', name: 'Two Digit Pana', icon: 'two-digit-pana', tint: '#A8E610' },
-  { id: 'sp-motor', name: 'SP MOTER', icon: 'bulk', tint: '#9B59B6' },
-  { id: 'dp-motor', name: 'DP MOTER', icon: 'bulk', tint: '#27AE60' },
-  { id: 'jodi-family', name: 'Jodi Family', icon: 'jodi', tint: '#5DADE2' },
-  { id: 'red-jodi', name: 'Red Jodi', icon: 'jodi', tint: '#E85D8A' },
-  { id: 'odd-even', name: 'Odd Even', icon: 'single-digit', tint: '#1ABC9C' },
-  { id: 'sp-common', name: 'SP Common', icon: 'single-pana', tint: '#9B59B6' },
-  { id: 'dp-common', name: 'DP Common', icon: 'double-pana', tint: '#27AE60' },
-  { id: 'cycle-jodi', name: 'Cycle Jodi', icon: 'jodi', tint: '#8E44AD' },
-  { id: 'digit-based-jodi', name: 'Digit Based Jodi', icon: 'jodi', tint: '#B8923A' },
+  { id: 'single-digit', name: 'Single Digit', icon: 'single-digit', tint: '#22C55E' },
+  { id: 'single-digit-bulk', name: 'Single Digit Bulk', icon: 'bulk', tint: '#FF3B30' },
+  { id: 'jodi', name: 'Jodi', icon: 'jodi', tint: '#5B6CFF' },
+  { id: 'jodi-bulk', name: 'Jodi Bulk', icon: 'bulk', tint: '#1A237E' },
+  { id: 'single-pana', name: 'Single Pana', icon: 'single-pana', tint: '#FF9F0A' },
+  { id: 'single-pana-bulk', name: 'Single Pana Bulk', icon: 'bulk', tint: '#BF5AF2' },
+  { id: 'double-pana', name: 'Double Pana', icon: 'double-pana', tint: '#A2845E' },
+  { id: 'double-pana-bulk', name: 'Double Pana Bulk', icon: 'bulk', tint: '#8E8E93' },
+  { id: 'triple-pana', name: 'Triple Pana', icon: 'triple-pana', tint: '#7D4CDB' },
+  { id: 'full-sangam', name: 'Full Sangam', icon: 'full-sangam', tint: '#FF6B00' },
+  // Display names follow the client's convention; ids keep the settlement format.
+  { id: 'half-sangam-b', name: 'Half Sangam (A)', icon: 'half-sangam', tint: '#E040FB' },
+  { id: 'half-sangam-a', name: 'Half Sangam (B)', icon: 'half-sangam', tint: '#FF3B30' },
+  { id: 'pana-family', name: 'Pana Family', icon: 'pana-family', tint: '#32D0E0' },
+  { id: 'sp-dp-tp', name: 'SP DP TP', icon: 'triple-pana', tint: '#2BBBAD' },
+  { id: 'two-digit-pana', name: 'Two Digit Pana', icon: 'two-digit-pana', tint: '#C6E000' },
+  { id: 'sp-motor', name: 'SP MOTER', icon: 'bulk', tint: '#C44DFF' },
+  { id: 'dp-motor', name: 'DP MOTER', icon: 'bulk', tint: '#34C759' },
+  { id: 'jodi-family', name: 'Jodi Family', icon: 'jodi', tint: '#32ADE6' },
+  { id: 'red-jodi', name: 'Red Jodi', icon: 'jodi', tint: '#FF2D55' },
+  { id: 'odd-even', name: 'Odd Even', icon: 'single-digit', tint: '#30D5C8' },
+  { id: 'sp-common', name: 'SP Common', icon: 'single-pana', tint: '#BF5AF2' },
+  { id: 'dp-common', name: 'DP Common', icon: 'double-pana', tint: '#34C759' },
+  { id: 'cycle-jodi', name: 'Cycle Jodi', icon: 'jodi', tint: '#5856D6' },
+  { id: 'digit-based-jodi', name: 'Digit Based Jodi', icon: 'jodi', tint: '#A2845E' },
 ];
-
-const DAY_KEYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 function formatAmPm(timeStr) {
   const [h, m] = String(timeStr).split(':').map(Number);
@@ -42,8 +44,8 @@ function formatAmPm(timeStr) {
   return `${String(hr).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`;
 }
 
-function todayKey(date = new Date()) {
-  return DAY_KEYS[date.getDay()];
+function todayKey() {
+  return istWeekdayKey(marketGameDateString());
 }
 
 function playsToday(playDays, dayKey) {
@@ -57,8 +59,11 @@ function playsToday(playDays, dayKey) {
 
 router.get('/', requireAuth, async (req, res, next) => {
   try {
+    const serverNowMs = Date.now();
     const cached = await cache.get('markets:v2');
-    if (cached) return res.json({ ok: true, items: cached, cached: true });
+    if (cached) {
+      return res.json({ ok: true, items: cached, cached: true, serverNowMs });
+    }
 
     const dayKey = todayKey();
     // Merge: DB (admin + seed) + scrape markets — all active rows
@@ -88,8 +93,8 @@ router.get('/', requireAuth, async (req, res, next) => {
         name: r.name,
         openTime: formatAmPm(r.openTimeRaw),
         closeTime: formatAmPm(r.closeTimeRaw),
-        openTimeRaw: r.openTimeRaw,
-        closeTimeRaw: r.closeTimeRaw,
+        openTimeRaw: String(r.openTimeRaw || '').slice(0, 8),
+        closeTimeRaw: String(r.closeTimeRaw || '').slice(0, 8),
         result: r.result || null,
         resultUpdatedAt: r.resultUpdatedAt || null,
         scrapeTiming: r.scrapeTiming || null,
@@ -100,7 +105,7 @@ router.get('/', requireAuth, async (req, res, next) => {
       }));
 
     await cache.set('markets:v2', items, 90);
-    res.json({ ok: true, items });
+    res.json({ ok: true, items, serverNowMs });
   } catch (err) {
     next(err);
   }
@@ -109,7 +114,7 @@ router.get('/', requireAuth, async (req, res, next) => {
 /** Declared results for a date (user home / charts). Saved in market_daily. */
 router.get('/results', requireAuth, async (req, res, next) => {
   try {
-    const date = String(req.query.date || istDateString()).slice(0, 10);
+    const date = String(req.query.date || marketGameDateString()).slice(0, 10);
     const marketId = String(req.query.marketId || '').trim();
     const params = { date };
     let where = 'md.result_date = :date AND md.result_declared = 1';

@@ -7,7 +7,7 @@
  */
 
 const { query } = require('../config/db');
-const { istDateString, toMysqlDatetime } = require('../utils/istDate');
+const { marketGameDateString, toMysqlDatetime } = require('../utils/istDate');
 
 function isPlaceholderResult(result) {
   const r = String(result || '').trim();
@@ -34,7 +34,7 @@ async function upsertMarketDaily({
   now = new Date(),
   resultDate: dateOverride,
 }) {
-  const resultDate = dateOverride || istDateString(now);
+  const resultDate = dateOverride || marketGameDateString(now);
   const nowSql = toMysqlDatetime(now);
   const resultVal = (result || '').trim() || null;
   const declared = isDeclaredResult(resultVal) ? 1 : 0;

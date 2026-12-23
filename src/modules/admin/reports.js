@@ -50,7 +50,9 @@ router.get(
   requireRole('admin'),
   async (req, res, next) => {
     try {
-      const date = String(req.query.date || istDateString()).slice(0, 10);
+      const date = String(
+        req.query.date || require('../../utils/istDate').marketGameDateString()
+      ).slice(0, 10);
       const rows = await query(
         `SELECT m.id, m.name, m.open_time AS openTimeRaw, m.close_time AS closeTimeRaw,
                 m.source, m.is_active AS isActive, m.sort_order AS sortOrder,
@@ -593,7 +595,9 @@ router.get(
   requireRole('admin'),
   async (req, res, next) => {
     try {
-      const date = String(req.query.date || istDateString()).slice(0, 10);
+      const date = String(
+        req.query.date || require('../../utils/istDate').marketGameDateString()
+      ).slice(0, 10);
       const marketId = String(req.query.marketId || '').trim();
       const params = { date };
       let where = 'md.result_date = :date';

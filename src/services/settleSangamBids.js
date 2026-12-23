@@ -7,6 +7,7 @@ const cache = require('../config/redis');
 const { payoutFor } = require('./gameRates');
 const { parseMatkaResult } = require('../utils/matkaResult');
 const { isSangamWin } = require('./sangamRules');
+const { marketGameDayBounds, toMysqlDatetime } = require('../utils/istDate');
 
 const SANGAM_GAMES = new Set([
   'full-sangam',
@@ -26,6 +27,7 @@ async function settleSangamBids({
   }
 
   const date = resultDate;
+  const { start, end } = marketGameDayBounds(date);
   const bids = await query(
     `SELECT id, user_id AS userId, game_id AS gameId, game_name AS gameName,
             number_value AS number, points, status
@@ -33,8 +35,13 @@ async function settleSangamBids({
      WHERE market_id = :marketId
        AND status = 'pending'
        AND game_id IN ('full-sangam', 'half-sangam-a', 'half-sangam-b')
-       AND DATE(created_at) = :date`,
-    { marketId, date }
+       AND created_at >= :startSql
+       AND created_at < :endSql`,
+    {
+      marketId,
+      startSql: toMysqlDatetime(start),
+      endSql: toMysqlDatetime(end),
+    }
   );
 
   if (!bids.length) return { settled: 0, won: 0, skipped: false };

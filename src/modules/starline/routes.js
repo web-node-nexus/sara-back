@@ -2,7 +2,7 @@ const express = require('express');
 const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
-const { todayStrIST, nowMinutesIST } = require('../../utils/istTime');
+const { todayStrIST, nowSecondsIST } = require('../../utils/istTime');
 const { declareSlot } = require('../../jobs/starlineResults');
 
 const router = express.Router();
@@ -11,7 +11,7 @@ router.get('/slots', requireAuth, async (req, res, next) => {
   try {
     const today = todayStrIST();
     const date = String(req.query.date || today).slice(0, 10);
-    const nowM = nowMinutesIST();
+    const nowSec = nowSecondsIST();
     const slots = await query(
       `SELECT s.id, s.name, s.time_label AS timeLabel, s.close_minutes AS closeMinutes,
               s.sort_order AS sortOrder,
@@ -30,7 +30,7 @@ router.get('/slots', requireAuth, async (req, res, next) => {
       const hasResult = s.result != null && s.result !== '';
       let status = 'running';
       if (hasResult) status = 'result';
-      else if (!isToday || nowM >= closeM) status = 'closed';
+      else if (!isToday || nowSec >= closeM * 60) status = 'closed';
       return {
         id: s.id,
         name: s.name,

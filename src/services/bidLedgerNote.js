@@ -64,7 +64,12 @@ function packNumbers(numbers, budget) {
  */
 function buildBidLedgerNote(opts) {
   const maxLen = Math.max(80, Number(opts.maxLen) || DEFAULT_MAX);
-  const session = opts.session === 'close' ? 'close' : 'open';
+  const session =
+    opts.session === 'close'
+      ? 'close'
+      : opts.session === 'open'
+        ? 'open'
+        : 'jodi';
   const line = scrub(opts.line || 'main', 16) || 'main';
   const prefix = [
     '#bid',

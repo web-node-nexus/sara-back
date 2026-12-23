@@ -58,14 +58,14 @@ function validateFullSangamNumber(number) {
 
 function validateHalfSangamANumber(number) {
   const p = parseHalfA(number);
-  if (!p) return 'Half Sangam (A) format: openDigit-closePana (e.g. 5-560)';
+  if (!p) return 'Half Sangam (B) format: openDigit-closePana (e.g. 5-560)';
   if (!isChartPana(p.closePana)) return 'Close Pana must be in chart order';
   return null;
 }
 
 function validateHalfSangamBNumber(number) {
   const p = parseHalfB(number);
-  if (!p) return 'Half Sangam (B) format: openPana-closeDigit (e.g. 249-1)';
+  if (!p) return 'Half Sangam (A) format: openPana-closeDigit (e.g. 249-1)';
   if (!isChartPana(p.openPana)) return 'Open Pana must be in chart order';
   return null;
 }
@@ -97,11 +97,19 @@ function isHalfSangamBWin(number, parsedResult) {
   );
 }
 
+function normalizeSangamNumber(number) {
+  return String(number || '')
+    .trim()
+    .replace(/\s+/g, '')
+    .replace(/[×xX]/g, '-');
+}
+
 function isSangamWin(gameId, number, resultRaw) {
   const parsed = parseMatkaResult(resultRaw);
-  if (gameId === 'full-sangam') return isFullSangamWin(number, parsed);
-  if (gameId === 'half-sangam-a') return isHalfSangamAWin(number, parsed);
-  if (gameId === 'half-sangam-b') return isHalfSangamBWin(number, parsed);
+  const n = normalizeSangamNumber(number);
+  if (gameId === 'full-sangam') return isFullSangamWin(n, parsed);
+  if (gameId === 'half-sangam-a') return isHalfSangamAWin(n, parsed);
+  if (gameId === 'half-sangam-b') return isHalfSangamBWin(n, parsed);
   return null;
 }
 

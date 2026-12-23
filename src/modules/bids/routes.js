@@ -6,13 +6,13 @@ const cache = require('../../config/redis');
 const { getAppSettings, validateBidsPayload } = require('../../services/appSettings');
 const { validateBidNumbers } = require('../../services/bidNumberRules');
 const { buildBidLedgerNote } = require('../../services/bidLedgerNote');
-const { nowMinutesIST } = require('../../utils/istTime');
+const { assertBidWindow } = require('../../services/bidWindow');
 
 const router = express.Router();
 
 router.get('/mine', requireAuth, async (req, res, next) => {
   try {
-    const limit = Math.min(Number(req.query.limit) || 50, 100);
+    const limit = Math.min(Number(req.query.limit) || 50, 300);
     const cursor = req.query.cursor ? Number(req.query.cursor) : null;
     const rows = await query(
       `SELECT id, market_id AS marketId, market_name AS marketName,
@@ -78,73 +78,12 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
 
     const total = body.bids.reduce((s, b) => s + b.points, 0);
 
-    // Starline: open-only + reject after slot close / inactive
-    if (body.marketId.startsWith('starline-')) {
-      for (const b of body.bids) {
-        if (b.session && b.session !== 'open') {
-          return res.status(400).json({
-            ok: false,
-            error: 'STARLINE_OPEN_ONLY',
-            message: 'Starline accepts Open session only',
-          });
-        }
-        b.session = 'open';
-      }
-      const slots = await query(
-        `SELECT close_minutes AS closeMinutes, is_active AS isActive
-         FROM starline_slots WHERE id = :id LIMIT 1`,
-        { id: body.marketId }
-      );
-      if (!slots[0] || !slots[0].isActive) {
-        return res.status(403).json({
-          ok: false,
-          error: 'STARLINE_OFF',
-          message: 'This Starline game is currently disabled',
-        });
-      }
-      const nowM = nowMinutesIST();
-      if (nowM >= Number(slots[0].closeMinutes)) {
-        return res.status(400).json({
-          ok: false,
-          error: 'STARLINE_CLOSED',
-          message: 'This Starline slot is closed',
-        });
-      }
-    }
-
-    // Jackpot: open-only + reject after slot close / inactive
-    if (body.marketId.startsWith('jackpot-')) {
-      for (const b of body.bids) {
-        if (b.session && b.session !== 'open') {
-          return res.status(400).json({
-            ok: false,
-            error: 'JACKPOT_OPEN_ONLY',
-            message: 'Jackpot accepts Open session only',
-          });
-        }
-        b.session = 'open';
-      }
-      const slots = await query(
-        `SELECT close_minutes AS closeMinutes, is_active AS isActive
-         FROM jackpot_slots WHERE id = :id LIMIT 1`,
-        { id: body.marketId }
-      );
-      if (!slots[0] || !slots[0].isActive) {
-        return res.status(403).json({
-          ok: false,
-          error: 'JACKPOT_OFF',
-          message: 'This Jackpot game is currently disabled',
-        });
-      }
-      const nowM = nowMinutesIST();
-      if (nowM >= Number(slots[0].closeMinutes)) {
-        return res.status(400).json({
-          ok: false,
-          error: 'JACKPOT_CLOSED',
-          message: 'This Jackpot slot is closed',
-        });
-      }
-    }
+    // Server IST clock only — device timezone / country cannot extend the window.
+    await assertBidWindow({
+      marketId: body.marketId,
+      gameId: body.gameId,
+      bids: body.bids,
+    });
 
     const created = await withTransaction(async (conn) => {
       const [wallets] = await conn.execute(
@@ -158,40 +97,23 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
         err.code = 'INSUFFICIENT_FUNDS';
         throw err;
       }
-      let balance = Number(wallet.balance) - total;
-      await conn.execute(
-        `UPDATE wallets SET balance = :balance, version = version + 1 WHERE user_id = :userId`,
-        { balance, userId: req.user.id }
-      );
+      // Re-check on the server clock after the wallet lock so a request
+      // that started before open cannot land even one second later.
+      await assertBidWindow({
+        marketId: body.marketId,
+        gameId: body.gameId,
+        bids: body.bids,
+      });
       const line = String(body.marketId || '').startsWith('starline-')
         ? 'starline'
         : String(body.marketId || '').startsWith('jackpot-')
           ? 'jackpot'
           : 'main';
-      const session =
-        body.bids[0]?.session === 'close' ? 'close' : 'open';
-      const note = buildBidLedgerNote({
-        marketName: body.marketName,
-        gameName: body.gameName,
-        session,
-        numbers: body.bids.map((b) => b.number),
-        line,
-      });
 
-      await conn.execute(
-        `INSERT INTO wallet_ledger
-          (user_id, type, amount, balance_after, note, ref_type)
-         VALUES (:userId, 'bid', :amount, :balanceAfter, :note, 'bids')`,
-        {
-          userId: req.user.id,
-          amount: total,
-          balanceAfter: balance,
-          note,
-        }
-      );
-
+      let balance = Number(wallet.balance);
       const ids = [];
       for (const bid of body.bids) {
+        const points = Math.round(Number(bid.points) * 100) / 100;
         const [r] = await conn.execute(
           `INSERT INTO bids
             (user_id, market_id, market_name, game_id, game_name, number_value, points, session)
@@ -204,12 +126,45 @@ router.post('/', requireAuth, requireRole('player'), async (req, res, next) => {
             gameId: body.gameId,
             gameName: body.gameName,
             number: bid.number,
-            points: bid.points,
+            points,
             session: bid.session || null,
           }
         );
         ids.push(r.insertId);
+
+        balance = Math.round((balance - points) * 100) / 100;
+        const session =
+          bid.session === 'close'
+            ? 'close'
+            : bid.session === 'open'
+              ? 'open'
+              : 'jodi';
+        const note = buildBidLedgerNote({
+          marketName: body.marketName,
+          gameName: body.gameName,
+          session,
+          numbers: [bid.number],
+          line,
+        });
+        await conn.execute(
+          `INSERT INTO wallet_ledger
+            (user_id, type, amount, balance_after, note, ref_type, ref_id)
+           VALUES
+            (:userId, 'bid', :amount, :balanceAfter, :note, 'bids', :refId)`,
+          {
+            userId: req.user.id,
+            amount: points,
+            balanceAfter: balance,
+            note,
+            refId: String(r.insertId),
+          }
+        );
       }
+
+      await conn.execute(
+        `UPDATE wallets SET balance = :balance, version = version + 1 WHERE user_id = :userId`,
+        { balance, userId: req.user.id }
+      );
       return { ids, balance, total };
     });
 

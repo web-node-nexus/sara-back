@@ -6,6 +6,7 @@ const cache = require('../../config/redis');
 const { createPayment } = require('../payments/imb');
 const { creditDepositFromOrder, tryCreditIfImbPaid } = require('./service');
 const { config } = require('../../config/env');
+const { expandBidLedgerRows } = require('../../services/expandBidLedger');
 const {
   getAppSettings,
   validateDepositAmount,
@@ -33,10 +34,11 @@ router.get('/', requireAuth, async (req, res, next) => {
 
 router.get('/ledger', requireAuth, async (req, res, next) => {
   try {
-    const limit = Math.min(Number(req.query.limit) || 50, 100);
+    const limit = Math.min(Number(req.query.limit) || 50, 300);
     const cursor = req.query.cursor ? Number(req.query.cursor) : null;
     const rows = await query(
-      `SELECT id, type, amount, balance_after AS balanceAfter, note, created_at AS createdAt
+      `SELECT id, type, amount, balance_after AS balanceAfter, note,
+              ref_id AS refId, created_at AS createdAt
        FROM wallet_ledger
        WHERE user_id = :userId
          AND (:cursor IS NULL OR id < :cursor)
@@ -44,8 +46,9 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
        LIMIT ${limit}`,
       { userId: req.user.id, cursor }
     );
+    const items = await expandBidLedgerRows(req.user.id, rows);
     const nextCursor = rows.length ? rows[rows.length - 1].id : null;
-    res.json({ ok: true, items: rows, nextCursor });
+    res.json({ ok: true, items, nextCursor });
   } catch (err) {
     next(err);
   }
