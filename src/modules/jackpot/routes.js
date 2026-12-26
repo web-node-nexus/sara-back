@@ -1,7 +1,9 @@
 const express = require('express');
+const { z } = require('zod');
 const { query } = require('../../config/db');
-const { requireAuth } = require('../../middleware/auth');
+const { requireAuth, requireRole } = require('../../middleware/auth');
 const { todayStrIST, nowSecondsIST } = require('../../utils/istTime');
+const { declareJackpotResult } = require('../../services/declareJackpotResult');
 
 const router = express.Router();
 
@@ -88,5 +90,35 @@ router.get('/chart', requireAuth, async (req, res, next) => {
     next(err);
   }
 });
+
+/** Admin: declare / override a jackpot slot result → settle + push */
+router.post(
+  '/declare',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          slotId: z.string().min(3).max(64),
+          result: z.string().min(1).max(8),
+          resultDate: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/)
+            .optional(),
+        })
+        .parse(req.body);
+
+      const out = await declareJackpotResult({
+        slotId: body.slotId,
+        result: body.result,
+        resultDate: body.resultDate,
+      });
+      res.json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 module.exports = router;

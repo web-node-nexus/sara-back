@@ -5,6 +5,7 @@ const { createApp } = require('./app');
 const { startScrapeJob, scrapeAndStore } = require('./jobs/scrapeMarkets');
 const { startMarketResetJob } = require('./jobs/resetMarkets');
 const { startStarlineJob } = require('./jobs/starlineResults');
+const { startJackpotJob } = require('./jobs/jackpotResults');
 const { startDepositReconcileJob } = require('./jobs/reconcileDeposits');
 const { settleDeclaredPendingBids } = require('./services/settleMarketBids');
 
@@ -16,6 +17,7 @@ app.listen(config.port, () => {
   startMarketResetJob(scrapeAndStore);
   startScrapeJob();
   startStarlineJob();
+  startJackpotJob();
   startDepositReconcileJob();
   settleDeclaredPendingBids().catch((err) =>
     console.error('[settle] Startup catch-up failed:', err.message)

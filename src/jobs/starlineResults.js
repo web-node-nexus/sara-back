@@ -1,19 +1,21 @@
 /**
  * Starline auto-result:
- * - After close + 5 minutes, pick open digit with least (or zero) money bet.
- * - Ank from single-digit bets directly; from 3-digit panas via (d1+d2+d3)%10;
- *   odd/even bets count toward 0-9 digits matching parity.
+ * - After close + 5 minutes, pick the ank (0-9) with least (or zero) money.
+ * - Then open one pana of that ank (SP / DP / TP). Any pana of the ank can
+ *   open; pick the pana with least (or zero) amount bet, not by pana type.
+ * - Single digit / odd-even settle on the ank; pana games settle on exact pana.
  */
 const { query, withTransaction } = require('../config/db');
 const { todayStrIST, nowMinutesIST } = require('../utils/istTime');
+const { istDayBounds, toMysqlDatetime } = require('../utils/istDate');
 const { notifyResultToAllPlayersAsync } = require('../services/pushNotifications');
 const { getAppSettings } = require('../services/appSettings');
-
-function panaAnk(pana) {
-  if (!/^\d{3}$/.test(String(pana))) return null;
-  const s = String(pana);
-  return (Number(s[0]) + Number(s[1]) + Number(s[2])) % 10;
-}
+const { payoutFor } = require('../services/gameRates');
+const {
+  panasForAnk,
+  panaAnk,
+  isChartPana,
+} = require('../data/starlinePanas');
 
 function bidAnks(gameId, number) {
   const n = String(number || '');
@@ -30,7 +32,6 @@ function bidAnks(gameId, number) {
       odd ? d % 2 === 1 : d % 2 === 0
     );
   }
-  // panas / motors / family / sp-dp-tp → 3-digit
   const ank = panaAnk(n);
   return ank == null ? [] : [ank];
 }
@@ -48,7 +49,50 @@ function pickLeastAnk(totals) {
   return best;
 }
 
-function isWinningBid(gameId, number, openDigit) {
+function pickLeastPana(ank, panaTotals) {
+  const panas = panasForAnk(ank);
+  if (!panas.length) return null;
+  let best = panas[0];
+  let bestAmt = panaTotals[best] ?? 0;
+  for (let i = 1; i < panas.length; i++) {
+    const pana = panas[i];
+    const amt = panaTotals[pana] ?? 0;
+    if (amt < bestAmt) {
+      best = pana;
+      bestAmt = amt;
+    }
+  }
+  return best;
+}
+
+function formatStarlineResult(pana, openDigit) {
+  return `${pana}-${openDigit}`;
+}
+
+function parseStarlinePana(result) {
+  const raw = String(result || '').trim();
+  const m = raw.match(/^(\d{3})\s*[-–]\s*(\d)$/);
+  if (m) return m[1];
+  if (/^\d{3}$/.test(raw)) return raw;
+  return '';
+}
+
+/** Live origin job stored `***-0` / `***-5`. Apps treat *** as pending. */
+function isDummyStarlineResult(result) {
+  const raw = String(result || '').trim();
+  if (!raw) return true;
+  if (/^\*{2,3}\s*[-–]?\s*\d$/.test(raw)) return true;
+  if (/^\*{2,3}\s*[-–]\s*\*{1,3}$/.test(raw)) return true;
+  return !parseStarlinePana(raw);
+}
+
+function dummyResultDigit(result) {
+  const raw = String(result || '').trim();
+  const m = raw.match(/(\d)\s*$/);
+  return m ? Number(m[1]) : null;
+}
+
+function isWinningBid(gameId, number, openDigit, openPana) {
   const n = String(number || '');
   if (gameId === 'single-digit' || gameId === 'single-digit-bulk') {
     return Number(n) === openDigit;
@@ -61,22 +105,62 @@ function isWinningBid(gameId, number, openDigit) {
       (n.toLowerCase() === 'even' && !odd)
     );
   }
-  const ank = panaAnk(n);
-  return ank != null && ank === openDigit;
+  if (/^\d{3}$/.test(n) && openPana) return n === openPana;
+  return false;
 }
 
-const { payoutFor } = require('../services/gameRates');
-
-/** Payout from admin Game Rates: points * (rate / amount) */
 async function winAmount(gameId, points) {
   return payoutFor('starline', gameId, points);
 }
 
+async function loadSlotBids(slotId, today) {
+  const bounds = istDayBounds(today);
+  return query(
+    `SELECT id, user_id AS userId, game_id AS gameId, number_value AS number, points, status
+     FROM bids
+     WHERE market_id = :slotId
+       AND created_at >= :startSql
+       AND created_at < :endSql`,
+    {
+      slotId,
+      startSql: toMysqlDatetime(bounds.start),
+      endSql: toMysqlDatetime(bounds.end),
+    }
+  );
+}
+
+function tallyBids(bids) {
+  const ankTotals = Array.from({ length: 10 }, () => 0);
+  const panaTotals = {};
+  for (const b of bids) {
+    const anks = bidAnks(b.gameId, b.number);
+    const share = anks.length ? Number(b.points) / anks.length : 0;
+    for (const a of anks) ankTotals[a] += share;
+
+    const n = String(b.number || '');
+    if (/^\d{3}$/.test(n)) {
+      panaTotals[n] = (panaTotals[n] || 0) + (Number(b.points) || 0);
+    }
+  }
+  return { ankTotals, panaTotals };
+}
+
 async function declareSlot(slot, today, opts = {}) {
+  const forcedPanaRaw = String(opts.openPana || '').replace(/\D/g, '');
+  const forcedPana = isChartPana(forcedPanaRaw) ? forcedPanaRaw : null;
   const forcedDigit =
     opts.openDigit != null && Number.isFinite(Number(opts.openDigit))
-      ? Number(opts.openDigit)
-      : null;
+      ? Math.max(0, Math.min(9, Number(opts.openDigit)))
+      : forcedPana
+        ? panaAnk(forcedPana)
+        : null;
+
+  if (forcedPana && forcedDigit != null && panaAnk(forcedPana) !== forcedDigit) {
+    const err = new Error('Pana ank does not match open digit');
+    err.status = 400;
+    err.code = 'PANA_DIGIT_MISMATCH';
+    throw err;
+  }
 
   const prev = await query(
     `SELECT open_digit AS openDigit, result_display AS result
@@ -86,52 +170,66 @@ async function declareSlot(slot, today, opts = {}) {
     { slotId: slot.id, today }
   );
 
-  const bids = await query(
-    `SELECT id, user_id AS userId, game_id AS gameId, number_value AS number, points, status
-     FROM bids
-     WHERE market_id = :slotId
-       AND DATE(created_at) = :today
-       AND status = 'pending'`,
-    { slotId: slot.id, today }
-  );
-
-  const totals = Array.from({ length: 10 }, () => 0);
-  for (const b of bids) {
-    const anks = bidAnks(b.gameId, b.number);
-    // Split points across matching anks for odd/even so each digit gets fair share
-    const share = anks.length ? Number(b.points) / anks.length : 0;
-    for (const a of anks) totals[a] += share;
-  }
+  const allBids = await loadSlotBids(slot.id, today);
+  const pendingBids = allBids.filter((b) => b.status === 'pending');
+  const { ankTotals, panaTotals } = tallyBids(allBids);
 
   const openDigit =
-    forcedDigit != null ? Math.max(0, Math.min(9, forcedDigit)) : pickLeastAnk(totals);
-  const resultDisplay = `***-${openDigit}`;
+    forcedDigit != null ? forcedDigit : pickLeastAnk(ankTotals);
+  const openPana = forcedPana || pickLeastPana(openDigit, panaTotals);
+  if (!openPana) {
+    throw new Error(`No chart pana for ank ${openDigit}`);
+  }
+  const resultDisplay = formatStarlineResult(openPana, openDigit);
 
+  const prevPana = parseStarlinePana(prev[0]?.result);
   const isNew = !prev[0];
   const changed =
     isNew ||
     Number(prev[0].openDigit) !== openDigit ||
-    String(prev[0].result || '') !== resultDisplay;
+    String(prev[0].result || '') !== resultDisplay ||
+    prevPana !== openPana;
 
   await withTransaction(async (conn) => {
-    await conn.execute(
-      `INSERT INTO starline_results
-        (slot_id, result_date, open_digit, result_display, declared_at)
-       VALUES (:slotId, :today, :digit, :display, NOW())
-       ON DUPLICATE KEY UPDATE
-         open_digit = VALUES(open_digit),
-         result_display = VALUES(result_display),
-         declared_at = VALUES(declared_at)`,
-      {
-        slotId: slot.id,
-        today,
-        digit: openDigit,
-        display: resultDisplay,
-      }
-    );
+    try {
+      await conn.execute(
+        `INSERT INTO starline_results
+          (slot_id, result_date, open_digit, open_pana, result_display, declared_at)
+         VALUES (:slotId, :today, :digit, :pana, :display, NOW())
+         ON DUPLICATE KEY UPDATE
+           open_digit = VALUES(open_digit),
+           open_pana = VALUES(open_pana),
+           result_display = VALUES(result_display),
+           declared_at = VALUES(declared_at)`,
+        {
+          slotId: slot.id,
+          today,
+          digit: openDigit,
+          pana: openPana,
+          display: resultDisplay,
+        }
+      );
+    } catch (err) {
+      if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+      await conn.execute(
+        `INSERT INTO starline_results
+          (slot_id, result_date, open_digit, result_display, declared_at)
+         VALUES (:slotId, :today, :digit, :display, NOW())
+         ON DUPLICATE KEY UPDATE
+           open_digit = VALUES(open_digit),
+           result_display = VALUES(result_display),
+           declared_at = VALUES(declared_at)`,
+        {
+          slotId: slot.id,
+          today,
+          digit: openDigit,
+          display: resultDisplay,
+        }
+      );
+    }
 
-    for (const b of bids) {
-      const won = isWinningBid(b.gameId, b.number, openDigit);
+    for (const b of pendingBids) {
+      const won = isWinningBid(b.gameId, b.number, openDigit, openPana);
       await conn.execute(
         `UPDATE bids SET status = :status WHERE id = :id AND status = 'pending'`,
         { status: won ? 'won' : 'lost', id: b.id }
@@ -164,7 +262,7 @@ async function declareSlot(slot, today, opts = {}) {
   });
 
   console.log(
-    `[starline] ${slot.id} ${today} → ${resultDisplay} (${bids.length} bids)`
+    `[starline] ${slot.id} ${today} → ${resultDisplay} (${pendingBids.length} pending bids)`
   );
 
   if (changed) {
@@ -179,6 +277,7 @@ async function declareSlot(slot, today, opts = {}) {
 
   return {
     openDigit,
+    openPana,
     result: resultDisplay,
     notified: changed,
     isNew,
@@ -198,17 +297,29 @@ async function runStarlineResultsOnce() {
 
   for (const slot of slots) {
     const closeM = Number(slot.closeMinutes);
-    if (nowM < closeM + 5) continue;
+    if (!Number.isFinite(closeM) || nowM < closeM + 5) continue;
 
     const existing = await query(
-      `SELECT id FROM starline_results
+      `SELECT id, open_digit AS openDigit, result_display AS result
+       FROM starline_results
        WHERE slot_id = :slotId AND result_date = :today LIMIT 1`,
       { slotId: slot.id, today }
     );
-    if (existing.length) continue;
+    const current = existing[0];
+    if (current && !isDummyStarlineResult(current.result)) continue;
 
     try {
-      await declareSlot(slot, today);
+      const keepDigit =
+        current && current.openDigit != null
+          ? Number(current.openDigit)
+          : dummyResultDigit(current?.result);
+      await declareSlot(
+        slot,
+        today,
+        keepDigit != null && Number.isFinite(keepDigit)
+          ? { openDigit: keepDigit }
+          : {}
+      );
     } catch (err) {
       console.error(`[starline] declare failed ${slot.id}:`, err.message);
     }
@@ -226,4 +337,12 @@ function startStarlineJob() {
   console.log('[starline] Auto-result job every 60s (+5 min after close)');
 }
 
-module.exports = { startStarlineJob, runStarlineResultsOnce, declareSlot };
+module.exports = {
+  startStarlineJob,
+  runStarlineResultsOnce,
+  declareSlot,
+  pickLeastAnk,
+  pickLeastPana,
+  isWinningBid,
+  isDummyStarlineResult,
+};

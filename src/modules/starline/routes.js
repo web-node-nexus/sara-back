@@ -4,6 +4,12 @@ const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const { todayStrIST, nowSecondsIST } = require('../../utils/istTime');
 const { declareSlot } = require('../../jobs/starlineResults');
+const { isChartPana, panaAnk } = require('../../data/starlinePanas');
+
+function panaFromResult(result) {
+  const m = String(result || '').trim().match(/^(\d{3})\s*[-–]\s*\d$/);
+  return m ? m[1] : null;
+}
 
 const router = express.Router();
 
@@ -39,6 +45,7 @@ router.get('/slots', requireAuth, async (req, res, next) => {
         status,
         result: s.result || null,
         openDigit: s.openDigit != null ? Number(s.openDigit) : null,
+        openPana: panaFromResult(s.result),
         declaredAt: s.declaredAt || null,
       };
     });
@@ -94,6 +101,7 @@ router.get('/chart', requireAuth, async (req, res, next) => {
       byDate[r.resultDate][r.slotId] = {
         result: r.result || null,
         openDigit: r.openDigit != null ? Number(r.openDigit) : null,
+        openPana: panaFromResult(r.result),
       };
     }
     const today = todayStrIST();
@@ -125,12 +133,28 @@ router.post(
         .object({
           slotId: z.string().min(3).max(64),
           openDigit: z.number().int().min(0).max(9).optional(),
+          openPana: z.string().regex(/^\d{3}$/).optional(),
           resultDate: z
             .string()
             .regex(/^\d{4}-\d{2}-\d{2}$/)
             .optional(),
         })
         .parse(req.body);
+
+      if (body.openDigit == null && !body.openPana) {
+        return res.status(400).json({
+          ok: false,
+          error: 'RESULT_REQUIRED',
+          message: 'Enter a digit 0-9 or a 3-digit pana',
+        });
+      }
+      if (body.openPana && !isChartPana(body.openPana)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'INVALID_PANA',
+          message: 'Enter a chart pana',
+        });
+      }
 
       const slots = await query(
         `SELECT id, name, close_minutes AS closeMinutes
@@ -143,7 +167,13 @@ router.post(
 
       const today = body.resultDate || todayStrIST();
       const out = await declareSlot(slots[0], today, {
-        openDigit: body.openDigit,
+        openDigit:
+          body.openDigit != null
+            ? body.openDigit
+            : body.openPana
+              ? panaAnk(body.openPana)
+              : undefined,
+        openPana: body.openPana,
       });
 
       res.json({

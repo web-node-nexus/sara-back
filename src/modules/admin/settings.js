@@ -75,6 +75,7 @@ router.patch(
           autoResult: z.boolean().optional(),
           disawarAutoResult: z.boolean().optional(),
           starlineAutoResult: z.boolean().optional(),
+          jackpotAutoResult: z.boolean().optional(),
         })
         .parse(req.body);
 

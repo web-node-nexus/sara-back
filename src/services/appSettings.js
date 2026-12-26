@@ -14,6 +14,7 @@ const DEFAULTS = {
   autoResult: true,
   disawarAutoResult: true,
   starlineAutoResult: true,
+  jackpotAutoResult: true,
   autoDepositStatus: true,
   autoDepositText: '',
   minDeposit: 200,
@@ -102,6 +103,8 @@ function mapRow(row) {
     autoResult: !!row.auto_result,
     disawarAutoResult: !!row.disawar_auto_result,
     starlineAutoResult: !!row.starline_auto_result,
+    jackpotAutoResult:
+      row.jackpot_auto_result == null ? true : !!row.jackpot_auto_result,
     autoDepositStatus: row.auto_deposit_status == null ? true : !!row.auto_deposit_status,
     autoDepositText: row.auto_deposit_text || '',
     minDeposit: Number(row.min_deposit ?? 200),
@@ -135,9 +138,27 @@ async function invalidateCache() {
   await cache.del(CACHE_KEY);
 }
 
+async function ensureJackpotAutoColumn() {
+  try {
+    await query(`SELECT jackpot_auto_result FROM app_settings LIMIT 1`);
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    await query(
+      `ALTER TABLE app_settings
+         ADD COLUMN jackpot_auto_result TINYINT(1) NOT NULL DEFAULT 1`
+    );
+  }
+}
+
 async function getAppSettings() {
   const cached = await cache.get(CACHE_KEY);
   if (cached) return cached;
+
+  try {
+    await ensureJackpotAutoColumn();
+  } catch (err) {
+    console.error('[settings] jackpot_auto_result column:', err.message);
+  }
 
   const rows = await query(`SELECT * FROM app_settings WHERE id = 1 LIMIT 1`);
   const settings = mapRow(rows[0]);
@@ -191,6 +212,11 @@ async function updateAppSettings(fields) {
   if (fields.starlineAutoResult !== undefined) {
     sets.push('starline_auto_result = :starlineAutoResult');
     params.starlineAutoResult = fields.starlineAutoResult ? 1 : 0;
+  }
+  if (fields.jackpotAutoResult !== undefined) {
+    await ensureJackpotAutoColumn();
+    sets.push('jackpot_auto_result = :jackpotAutoResult');
+    params.jackpotAutoResult = fields.jackpotAutoResult ? 1 : 0;
   }
 
   if (!sets.length) return getAppSettings();
