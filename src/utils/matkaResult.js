@@ -133,7 +133,7 @@ function mergeOpenClose(existingResult, session, incoming) {
 
   if (session === 'close') {
     if (!current.hasOpen) {
-      const err = new Error('Pehle Open Result add karein');
+      const err = new Error('Add the Open result first');
       err.status = 400;
       err.code = 'OPEN_REQUIRED';
       throw err;

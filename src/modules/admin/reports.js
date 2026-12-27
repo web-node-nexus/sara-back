@@ -10,6 +10,7 @@ const {
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const { toIso } = require('../../utils/toIso');
 const { syncBidLedgerAfterUpdate } = require('../../services/bidLedgerSync');
 const {
   marketGameDateString,
@@ -20,6 +21,66 @@ const router = express.Router();
 
 function money(n) {
   return Number(n || 0);
+}
+
+function parseBidNote(note) {
+  const raw = String(note || '').trim();
+  if (!raw.startsWith('#bid|')) return null;
+  const parts = raw.split('|');
+  if (parts.length < 5) return null;
+  return {
+    market: parts[1] || '',
+    gameType: parts[2] || '',
+    session: parts[3] || '',
+    numbers: parts[4] || '',
+  };
+}
+
+function sessionLabel(value) {
+  const v = String(value || '').toLowerCase();
+  if (v === 'open') return 'Open';
+  if (v === 'close') return 'Close';
+  if (v === 'jodi' || v === 'both') return 'Jodi';
+  return value ? String(value) : '—';
+}
+
+function withdrawStatusLabel(status) {
+  const v = String(status || '').toLowerCase();
+  if (v === 'rejected') return 'Rejected';
+  if (v === 'paid') return 'Paid';
+  if (v === 'approved') return 'Approved';
+  if (v === 'processing') return 'Processing';
+  if (v === 'pending') return 'Pending';
+  return status ? String(status) : 'Pending';
+}
+
+function matchWithdraw(row, requests, used) {
+  const refId = Number(row.refId);
+  if (refId > 0) {
+    const hit = requests.find((w) => Number(w.id) === refId);
+    if (hit) {
+      used.add(Number(hit.id));
+      return hit;
+    }
+  }
+  const amt = Math.abs(Number(row.amount) || 0);
+  const ts = new Date(row.createdAt).getTime();
+  let best = null;
+  let bestDiff = Infinity;
+  for (const w of requests) {
+    if (used.has(Number(w.id))) continue;
+    if (Math.abs(Number(w.amount) - amt) > 0.009) continue;
+    const diff = Math.abs(new Date(w.createdAt).getTime() - ts);
+    if (diff < bestDiff) {
+      best = w;
+      bestDiff = diff;
+    }
+  }
+  if (best && bestDiff <= 15 * 60 * 1000) {
+    used.add(Number(best.id));
+    return best;
+  }
+  return null;
 }
 
 const BID_REPORT_TYPES = [
@@ -807,7 +868,7 @@ router.get(
           user: null,
           type,
           items: [],
-          message: 'User nahi mila',
+          message: 'User not found',
         });
       }
 
@@ -829,7 +890,51 @@ router.get(
         { userId: user.id }
       );
 
-      const items = rows.map((r) => {
+      const bidIds = [
+        ...new Set(
+          rows
+            .filter(
+              (r) =>
+                r.type === 'bid' &&
+                r.refId &&
+                String(r.refType || '') === 'bids'
+            )
+            .map((r) => Number(r.refId))
+            .filter((n) => n > 0)
+        ),
+      ];
+      const bidsById = {};
+      if (bidIds.length) {
+        const bidRows = await query(
+          `SELECT id, market_name AS marketName, game_name AS gameName,
+                  number_value AS number, session, status
+           FROM bids
+           WHERE user_id = :userId
+             AND id IN (${bidIds.map((_, i) => `:b${i}`).join(',')})`,
+          Object.fromEntries([
+            ['userId', user.id],
+            ...bidIds.map((id, i) => [`b${i}`, id]),
+          ])
+        );
+        for (const b of bidRows) bidsById[Number(b.id)] = b;
+      }
+
+      const withdraws = await query(
+        `SELECT id, amount, status, note, upi_id AS upiId,
+                account_name AS accountName, account_number AS accountNumber,
+                ifsc, bank_name AS bankName, payout_status AS payoutStatus,
+                client_ref_id AS clientRefId, created_at AS createdAt
+         FROM withdraw_requests
+         WHERE user_id = :userId
+         ORDER BY id DESC
+         LIMIT 400`,
+        { userId: user.id }
+      );
+      const usedWithdraw = new Set();
+
+      const chrono = [...rows].reverse();
+      const built = [];
+      for (const r of chrono) {
         const ledgerType = r.type;
         let tab = 'All';
         if (ledgerType === 'win') tab = 'Win';
@@ -842,32 +947,172 @@ router.get(
           ledgerType === 'withdraw' || ledgerType === 'bid'
             ? -Math.abs(amt)
             : amt;
+        const currentBalance = money(r.balanceAfter);
+        const previousBalance = money(currentBalance - signed);
+        const parsedBid = parseBidNote(r.note);
+        const bid =
+          ledgerType === 'bid' && r.refId
+            ? bidsById[Number(r.refId)] || null
+            : null;
+        const wr =
+          ledgerType === 'withdraw' ||
+          String(r.refType || '') === 'withdraw_request'
+            ? matchWithdraw(r, withdraws, usedWithdraw)
+            : null;
 
-        return {
+        const details = [];
+        let title = ledgerType;
+        let badge = String(ledgerType || '').toUpperCase();
+        let badgeTone = 'neutral';
+
+        if (ledgerType === 'bid') {
+          title = 'Bid Placed';
+          badge = 'BID';
+          badgeTone = 'bid';
+          const sessionRaw = bid?.session || parsedBid?.session || '';
+          details.push(
+            { label: 'Market', value: bid?.marketName || parsedBid?.market || '—' },
+            { label: 'Session', value: sessionLabel(sessionRaw) },
+            {
+              label: 'Game Type',
+              value: bid?.gameName || parsedBid?.gameType || '—',
+            },
+            {
+              label: 'Numbers',
+              value: bid?.number || parsedBid?.numbers || '—',
+            },
+            { label: 'Status', value: 'debit' }
+          );
+        } else if (ledgerType === 'withdraw') {
+          const rejected = String(wr?.status || '').toLowerCase() === 'rejected';
+          title = rejected ? 'Request Reject' : 'Withdraw Request';
+          badge = 'WITHDRAW';
+          badgeTone = 'withdraw';
+          const method = wr?.upiId ? 'UPI' : wr?.accountNumber ? 'Bank' : 'UPI';
+          details.push({
+            label: 'Amount',
+            value: `Rs.${money(Math.abs(amt)).toLocaleString('en-IN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}`,
+          });
+          details.push({ label: 'Method', value: method });
+          if (wr?.upiId) {
+            details.push({ label: 'UPI ID', value: wr.upiId });
+            details.push({
+              label: 'UPI Name',
+              value: wr.accountName || user.name || '—',
+            });
+          } else if (wr?.accountNumber) {
+            details.push({
+              label: 'Account',
+              value: wr.accountNumber,
+            });
+            details.push({
+              label: 'Holder',
+              value: wr.accountName || '—',
+            });
+            if (wr.ifsc) details.push({ label: 'IFSC', value: wr.ifsc });
+          }
+          details.push({
+            label: 'Status',
+            value: withdrawStatusLabel(wr?.status),
+          });
+          details.push({
+            label: 'Type',
+            value: wr?.clientRefId ? 'Auto' : 'Manual',
+          });
+        } else if (ledgerType === 'win') {
+          title = 'Win Credit';
+          badge = 'WIN';
+          badgeTone = 'win';
+          details.push({
+            label: 'Amount',
+            value: `Rs.${money(Math.abs(amt)).toLocaleString('en-IN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}`,
+          });
+          if (r.note) details.push({ label: 'Note', value: r.note });
+          details.push({ label: 'Status', value: 'credit' });
+        } else if (
+          ledgerType === 'adjust' &&
+          String(r.refType || '') === 'withdraw_request'
+        ) {
+          title = 'Withdraw Refund';
+          badge = 'ADD';
+          badgeTone = 'add';
+          tab = 'Add';
+          details.push({
+            label: 'Amount',
+            value: `Rs.${money(Math.abs(amt)).toLocaleString('en-IN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}`,
+          });
+          details.push({ label: 'Status', value: 'Refunded' });
+          details.push({ label: 'Type', value: 'Manual' });
+        } else {
+          const isAdd =
+            ledgerType === 'deposit' ||
+            (ledgerType === 'adjust' && signed >= 0);
+          title = isAdd ? 'Amount Added' : 'Admin Adjust';
+          badge = isAdd ? 'ADD' : 'ADJUST';
+          badgeTone = isAdd ? 'add' : 'neutral';
+          details.push({
+            label: 'Amount',
+            value: `Rs.${money(Math.abs(amt)).toLocaleString('en-IN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}`,
+          });
+          details.push({
+            label: 'Method',
+            value:
+              ledgerType === 'adjust' || String(r.refType || '') === 'admin_adjust'
+                ? 'Manual'
+                : String(r.refType || '') === 'payment_order'
+                  ? 'Gateway'
+                  : 'UPI',
+          });
+          if (r.note) details.push({ label: 'Note', value: r.note });
+          details.push({
+            label: 'Status',
+            value: signed >= 0 ? 'credit' : 'debit',
+          });
+          details.push({
+            label: 'Type',
+            value:
+              ledgerType === 'adjust' || String(r.refType || '') === 'admin_adjust'
+                ? 'Manual'
+                : 'Auto',
+          });
+        }
+
+        built.push({
           id: r.id,
           type: ledgerType,
           tab,
           amount: amt,
           signedAmount: signed,
-          balanceAfter: money(r.balanceAfter),
+          balanceAfter: currentBalance,
+          previousBalance,
+          currentBalance,
           note: r.note || '',
           refType: r.refType || null,
           refId: r.refId || null,
-          createdAt: r.createdAt,
-          title:
-            ledgerType === 'win'
-              ? 'Win Credit'
-              : ledgerType === 'deposit'
-                ? 'Deposit'
-                : ledgerType === 'adjust'
-                  ? 'Admin Adjust'
-                  : ledgerType === 'withdraw'
-                    ? 'Withdrawal'
-                    : ledgerType === 'bid'
-                      ? 'Bid Deduct'
-                      : ledgerType,
-        };
-      });
+          createdAt: toIso(r.createdAt),
+          title,
+          badge,
+          badgeTone,
+          details,
+        });
+      }
+
+      const items = built.reverse();
+      const currentBal = money(user.balance);
+      const oldest = items[items.length - 1];
+      const openingBal = oldest ? money(oldest.previousBalance) : currentBal;
 
       res.json({
         ok: true,
@@ -877,9 +1122,11 @@ router.get(
           phone: user.phone,
           loginId: user.loginId,
           status: user.status,
-          balance: money(user.balance),
+          balance: currentBal,
         },
         type,
+        openingBal,
+        currentBal,
         items,
         total: items.length,
       });

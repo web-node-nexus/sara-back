@@ -12,9 +12,25 @@ const { getAppSettings, supportPublicConfig } = require('../../services/appSetti
 const router = express.Router();
 
 function clipPreview(value) {
-  const text = String(value || '').replace(/\s+/g, ' ').trim();
-  if (text.length <= 240) return text;
-  return `${text.slice(0, 239)}…`;
+  let text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (text.length > 180) text = `${text.slice(0, 179)}…`;
+  while (text && Buffer.byteLength(text, 'utf8') > 240) {
+    text = text.slice(0, -1);
+  }
+  return text;
+}
+
+function isPreviewTooLong(err) {
+  return err && (err.code === 'ER_DATA_TOO_LONG' || err.errno === 1406);
+}
+
+async function updateThreadAfterMessage(conn, sql, params) {
+  try {
+    await conn.execute(sql, params);
+  } catch (err) {
+    if (!isPreviewTooLong(err)) throw err;
+    await conn.execute(sql, { ...params, preview: 'Message' });
+  }
 }
 
 async function rejectIfPlayerSupportOff(req, res, next) {
@@ -365,7 +381,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
       return res.status(403).json({
         ok: false,
         error: 'SUPPORT_BLOCKED',
-        message: 'Support ne aapko block kar diya hai. Call ya message nahi bhej sakte.',
+        message: 'Support has blocked you. You cannot call or send messages.',
       });
     }
 
@@ -422,7 +438,8 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
           : Number(thread.unread_for_user || 0);
 
       if (shouldClaim) {
-        await conn.execute(
+        await updateThreadAfterMessage(
+          conn,
           `UPDATE chat_threads
            SET last_message_preview = :preview,
                last_message_at = NOW(),
@@ -441,7 +458,8 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
           }
         );
       } else {
-        await conn.execute(
+        await updateThreadAfterMessage(
+          conn,
           `UPDATE chat_threads
            SET last_message_preview = :preview,
                last_message_at = NOW(),

@@ -17,6 +17,11 @@ const {
   withdrawPublicConfig,
 } = require('../../services/appSettings');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const {
+  dedupePaymentRows,
+  pruneDuplicatePayments,
+  upsertPaymentMethod,
+} = require('../../utils/paymentMethods');
 
 const router = express.Router();
 
@@ -243,13 +248,16 @@ router.get(
 
 router.get('/payment-methods', requireAuth, requireRole('player'), async (req, res, next) => {
   try {
-    const rows = await query(
-      `SELECT id, type, label, bank_name AS bankName, account_name AS accountName,
-              account_number AS accountNumber, ifsc, upi_id AS upiId
-       FROM user_payment_methods
-       WHERE user_id = :userId
-       ORDER BY id DESC`,
-      { userId: req.user.id }
+    await pruneDuplicatePayments(req.user.id);
+    const rows = dedupePaymentRows(
+      await query(
+        `SELECT id, type, label, bank_name AS bankName, account_name AS accountName,
+                account_number AS accountNumber, ifsc, upi_id AS upiId
+         FROM user_payment_methods
+         WHERE user_id = :userId
+         ORDER BY id DESC`,
+        { userId: req.user.id }
+      )
     );
     res.json({ ok: true, items: rows });
   } catch (err) {
@@ -287,34 +295,20 @@ router.post('/payment-methods', requireAuth, requireRole('player'), async (req, 
       });
     }
 
-    const result = await query(
-      `INSERT INTO user_payment_methods
-        (user_id, type, label, bank_name, account_name, account_number, ifsc, upi_id)
-       VALUES
-        (:userId, :type, :label, :bankName, :accountName, :accountNumber, :ifsc, :upiId)`,
-      {
-        userId: req.user.id,
-        type: body.type,
-        label: body.label || body.bankName || body.upiId || null,
-        bankName: body.bankName || null,
-        accountName: body.accountName || null,
-        accountNumber: body.accountNumber || null,
-        ifsc: body.ifsc ? body.ifsc.toUpperCase() : null,
-        upiId: body.upiId || null,
-      }
-    );
+    const saved = await upsertPaymentMethod(req.user.id, body);
 
-    res.status(201).json({
+    res.status(saved.updated ? 200 : 201).json({
       ok: true,
+      updated: saved.updated,
       item: {
-        id: result.insertId,
+        id: saved.id,
         type: body.type,
-        label: body.label || body.bankName || body.upiId || null,
-        bankName: body.bankName || null,
-        accountName: body.accountName || null,
-        accountNumber: body.accountNumber || null,
-        ifsc: body.ifsc ? body.ifsc.toUpperCase() : null,
-        upiId: body.upiId || null,
+        label: saved.label,
+        bankName: saved.bankName,
+        accountName: saved.accountName,
+        accountNumber: saved.accountNumber,
+        ifsc: saved.ifsc,
+        upiId: saved.upiId,
       },
     });
   } catch (err) {
@@ -405,12 +399,6 @@ router.post('/withdraw', requireAuth, requireRole('player'), async (req, res, ne
         `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
         [balance, req.user.id]
       );
-      await conn.execute(
-        `INSERT INTO wallet_ledger
-          (user_id, type, amount, balance_after, note, ref_type)
-         VALUES (?, 'withdraw', ?, ?, ?, 'withdraw_request')`,
-        [req.user.id, body.amount, balance, body.note || 'Withdraw request']
-      );
       const [wr] = await conn.execute(
         `INSERT INTO withdraw_requests
           (user_id, amount, status, note, upi_id, account_name, account_number, ifsc, bank_name)
@@ -424,6 +412,18 @@ router.post('/withdraw', requireAuth, requireRole('player'), async (req, res, ne
           accountNumber || null,
           ifsc || null,
           bankName || null,
+        ]
+      );
+      await conn.execute(
+        `INSERT INTO wallet_ledger
+          (user_id, type, amount, balance_after, note, ref_type, ref_id)
+         VALUES (?, 'withdraw', ?, ?, ?, 'withdraw_request', ?)`,
+        [
+          req.user.id,
+          body.amount,
+          balance,
+          body.note || 'Withdraw request',
+          String(wr.insertId),
         ]
       );
       return { balance, withdrawId: wr.insertId };

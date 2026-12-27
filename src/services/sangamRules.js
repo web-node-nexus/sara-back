@@ -51,7 +51,7 @@ function validateFullSangamNumber(number) {
   const p = parseFull(number);
   if (!p) return 'Full Sangam format: openPana-closePana';
   if (!isChartPana(p.openPana) || !isChartPana(p.closePana)) {
-    return 'Open aur Close dono chart-order pana hone chahiye';
+    return 'Open and Close must both be chart-order panas';
   }
   return null;
 }

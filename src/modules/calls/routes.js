@@ -200,7 +200,7 @@ router.post('/', requireAuth, async (req, res, next) => {
         return res.status(403).json({
           ok: false,
           error: 'SUPPORT_BLOCKED',
-          message: 'Support ne aapko block kar diya hai. Call nahi lag sakti.',
+          message: 'Support has blocked you. Calls cannot be placed.',
         });
       }
       if (thread.user_id !== req.user.id) {

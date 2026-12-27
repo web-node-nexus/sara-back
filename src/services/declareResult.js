@@ -363,7 +363,7 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
     { id: marketId, date }
   );
   if (!daily[0] || !daily[0].result) {
-    const err = new Error('Is date pe koi result nahi hai');
+    const err = new Error('No result found for this date');
     err.status = 400;
     err.code = 'NO_RESULT';
     throw err;
@@ -371,19 +371,19 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
 
   const parsed = parseMatkaResult(daily[0].result);
   if (sess === 'close' && !parsed.hasClose) {
-    const err = new Error('Close result declare nahi hua');
+    const err = new Error('Close result has not been declared');
     err.status = 400;
     err.code = 'NO_CLOSE';
     throw err;
   }
   if (sess === 'open' && !parsed.hasOpen) {
-    const err = new Error('Open result declare nahi hua');
+    const err = new Error('Open result has not been declared');
     err.status = 400;
     err.code = 'NO_OPEN';
     throw err;
   }
   if (sess === 'open' && parsed.hasClose) {
-    const err = new Error('Pehle Close result reverse karein');
+    const err = new Error('Reverse the Close result first');
     err.status = 400;
     err.code = 'CLOSE_EXISTS';
     throw err;

@@ -6,6 +6,11 @@ const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { notifyAdminActivity, sendAdminActivityPush } = require('../../services/pushNotifications');
 const { toIso } = require('../../utils/toIso');
+const {
+  dedupePaymentRows,
+  pruneDuplicatePayments,
+  upsertPaymentMethod,
+} = require('../../utils/paymentMethods');
 
 const router = express.Router();
 
@@ -264,13 +269,16 @@ router.get(
         }
       );
 
-      const payments = await query(
-        `SELECT id, type, label, bank_name AS bankName, account_name AS accountName,
-                account_number AS accountNumber, ifsc, upi_id AS upiId, created_at AS createdAt
-         FROM user_payment_methods
-         WHERE user_id = :id
-         ORDER BY id DESC`,
-        { id }
+      await pruneDuplicatePayments(id);
+      const payments = dedupePaymentRows(
+        await query(
+          `SELECT id, type, label, bank_name AS bankName, account_name AS accountName,
+                  account_number AS accountNumber, ifsc, upi_id AS upiId, created_at AS createdAt
+           FROM user_payment_methods
+           WHERE user_id = :id
+           ORDER BY id DESC`,
+          { id }
+        )
       );
 
       // Fallback: distinct bank/upi from past withdraw requests
@@ -410,14 +418,14 @@ router.patch(
       if (body.password) {
         notifyAdminActivity(id, {
           title: 'Password updated',
-          body: 'Admin ne aapka password change kar diya hai.',
+          body: 'Admin changed your password.',
           activity: 'password_changed',
         });
       }
       if (body.name != null) {
         notifyAdminActivity(id, {
           title: 'Username updated',
-          body: `Aapka naya username: ${body.name.trim()}`,
+          body: `Your new username is ${body.name.trim()}`,
           activity: 'username_changed',
           extra: { name: body.name.trim() },
         });
@@ -425,13 +433,13 @@ router.patch(
       if (body.status === 'blocked') {
         notifyAdminActivity(id, {
           title: 'Account deactivated',
-          body: 'Admin ne aapka account block / deactivate kar diya hai.',
+          body: 'Admin blocked or deactivated your account.',
           activity: 'account_blocked',
         });
       } else if (body.status === 'active') {
         notifyAdminActivity(id, {
           title: 'Account activated',
-          body: 'Aapka account phir se active kar diya gaya hai.',
+          body: 'Your account has been activated again.',
           activity: 'account_activated',
         });
       }
@@ -519,14 +527,14 @@ router.post(
       if (body.direction === 'credit') {
         notifyAdminActivity(id, {
           title: 'Amount added',
-          body: `Admin ne aapke account me ${rupee(amt)} add kiye. New balance: ${rupee(out.balance)}`,
+          body: `Admin added ${rupee(amt)} to your account. New balance: ${rupee(out.balance)}`,
           activity: 'balance_credit',
           extra: { amount: amt, balance: out.balance, direction: 'credit' },
         });
       } else {
         notifyAdminActivity(id, {
           title: 'Amount deducted',
-          body: `Admin ne aapke account se ${rupee(amt)} deduct kiye. New balance: ${rupee(out.balance)}`,
+          body: `Admin deducted ${rupee(amt)} from your account. New balance: ${rupee(out.balance)}`,
           activity: 'balance_debit',
           extra: { amount: amt, balance: out.balance, direction: 'debit' },
         });
@@ -559,7 +567,7 @@ router.delete(
         await sendAdminActivityPush({
           recipientUserId: id,
           title: 'Account removed',
-          body: 'Admin ne aapka account delete kar diya hai.',
+          body: 'Admin deleted your account.',
           activity: 'account_deleted',
         }).catch(() => undefined);
         await query(`DELETE FROM users WHERE id = :id`, { id });
@@ -570,7 +578,7 @@ router.delete(
         );
         notifyAdminActivity(id, {
           title: 'Account deactivated',
-          body: 'Admin ne aapka account deactivate kar diya hai.',
+          body: 'Admin deactivated your account.',
           activity: 'account_blocked',
         });
       }
@@ -617,34 +625,23 @@ router.post(
         });
       }
 
-      const result = await query(
-        `INSERT INTO user_payment_methods
-          (user_id, type, label, bank_name, account_name, account_number, ifsc, upi_id)
-         VALUES
-          (:userId, :type, :label, :bankName, :accountName, :accountNumber, :ifsc, :upiId)`,
-        {
-          userId: id,
-          type: body.type,
-          label: body.label || body.bankName || body.upiId || null,
-          bankName: body.bankName || null,
-          accountName: body.accountName || null,
-          accountNumber: body.accountNumber || null,
-          ifsc: body.ifsc ? body.ifsc.toUpperCase() : null,
-          upiId: body.upiId || null,
-        }
-      );
+      const saved = await upsertPaymentMethod(id, body);
 
       notifyAdminActivity(id, {
-        title: 'Payment details added',
+        title: saved.updated ? 'Payment details updated' : 'Payment details added',
         body:
           body.type === 'bank'
-            ? `Admin ne bank details add kiye (${body.bankName || 'Bank'}).`
-            : `Admin ne UPI add kiya (${body.upiId}).`,
-        activity: 'payment_added',
+            ? `Admin ${saved.updated ? 'updated' : 'added'} bank details (${body.bankName || 'Bank'}).`
+            : `Admin ${saved.updated ? 'updated' : 'added'} UPI (${body.upiId}).`,
+        activity: saved.updated ? 'payment_updated' : 'payment_added',
         extra: { paymentType: body.type },
       });
 
-      res.status(201).json({ ok: true, id: result.insertId });
+      res.status(saved.updated ? 200 : 201).json({
+        ok: true,
+        id: saved.id,
+        updated: saved.updated,
+      });
     } catch (err) {
       next(err);
     }
@@ -665,7 +662,7 @@ router.delete(
       );
       notifyAdminActivity(uid, {
         title: 'Payment details removed',
-        body: 'Admin ne aapke payment details hata diye hain.',
+        body: 'Admin removed your payment details.',
         activity: 'payment_removed',
       });
       res.json({ ok: true });
