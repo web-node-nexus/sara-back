@@ -4,8 +4,10 @@ const { requireAuth } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const {
   marketGameDateString,
+  marketGameDateForMarket,
   istWeekdayKey,
 } = require('../../utils/istDate');
+const { parseMatkaResult } = require('../../utils/matkaResult');
 
 const router = express.Router();
 
@@ -86,23 +88,43 @@ router.get('/', requireAuth, async (req, res, next) => {
        LIMIT 150`
     );
 
+    const dailyRows = await query(
+      `SELECT market_id AS marketId, result,
+              DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate
+       FROM market_daily
+       WHERE result_declared = 1
+         AND result_date >= :fromDate`,
+      { fromDate: require('../../utils/istDate').shiftIstDate(marketGameDateString(), -1) }
+    );
+    const dailyByKey = new Map(
+      (dailyRows || []).map((d) => [`${d.marketId}|${d.resultDate}`, d.result])
+    );
+
     const items = rows
       .filter((r) => playsToday(r.playDays, dayKey))
-      .map((r, index) => ({
-        id: r.id,
-        name: r.name,
-        openTime: formatAmPm(r.openTimeRaw),
-        closeTime: formatAmPm(r.closeTimeRaw),
-        openTimeRaw: String(r.openTimeRaw || '').slice(0, 8),
-        closeTimeRaw: String(r.closeTimeRaw || '').slice(0, 8),
-        result: r.result || null,
-        resultUpdatedAt: r.resultUpdatedAt || null,
-        scrapeTiming: r.scrapeTiming || null,
-        source: r.source || 'scrape',
-        status: 'live',
-        index: index + 1,
-        isActive: !!r.isActive,
-      }));
+      .map((r, index) => {
+        const gameDate = marketGameDateForMarket(r.openTimeRaw, r.closeTimeRaw);
+        const dailyResult = dailyByKey.get(`${r.id}|${gameDate}`) || null;
+        const parsed = parseMatkaResult(dailyResult || r.result);
+        return {
+          id: r.id,
+          name: r.name,
+          openTime: formatAmPm(r.openTimeRaw),
+          closeTime: formatAmPm(r.closeTimeRaw),
+          openTimeRaw: String(r.openTimeRaw || '').slice(0, 8),
+          closeTimeRaw: String(r.closeTimeRaw || '').slice(0, 8),
+          result: dailyResult || r.result || null,
+          resultUpdatedAt: r.resultUpdatedAt || null,
+          scrapeTiming: r.scrapeTiming || null,
+          source: r.source || 'scrape',
+          status: 'live',
+          index: index + 1,
+          isActive: !!r.isActive,
+          gameDate,
+          hasOpen: parsed.hasOpen,
+          hasClose: parsed.hasClose,
+        };
+      });
 
     await cache.set('markets:v2', items, 90);
     res.json({ ok: true, items, serverNowMs });

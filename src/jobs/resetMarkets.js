@@ -1,5 +1,5 @@
 /**
- * Main-market daily reset at 02:00 IST.
+ * Main-market daily reset at 12:00 AM IST.
  * - Clears live result on scrape / seed / admin markets
  * - Keeps market_daily, bids, charts, and market rows
  * - Then scrapes so the new game day list can refresh
@@ -14,6 +14,8 @@ const {
   MARKET_RESET_MINUTES,
   shiftIstDate,
   toMysqlDatetime,
+  isOvernightMarket,
+  timeToMinutes,
 } = require('../utils/istDate');
 
 let running = false;
@@ -47,14 +49,73 @@ async function markReset(gameDate) {
   );
 }
 
-/** Clear live board only. History tables stay intact. */
+/** Clear live board only. History tables stay intact. Overnight markets still before close keep yesterday's live result. */
 async function clearLiveMarketResults() {
+  const rows = await query(
+    `SELECT id, open_time AS openTime, close_time AS closeTime
+     FROM markets
+     WHERE id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'`
+  );
+  const nowMins = istMinutes();
+  const ids = (rows || [])
+    .filter((row) => {
+      if (
+        isOvernightMarket(row.openTime, row.closeTime) &&
+        nowMins < timeToMinutes(row.closeTime)
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((row) => row.id);
+  if (ids.length) {
+    const placeholders = ids.map((_, i) => `:id${i}`).join(', ');
+    const params = {};
+    ids.forEach((id, i) => {
+      params[`id${i}`] = id;
+    });
+    await query(
+      `UPDATE markets
+       SET result = NULL,
+           result_updated_at = NULL
+       WHERE id IN (${placeholders})`,
+      params
+    );
+  }
+  await cache.del('markets:v2');
+}
+
+/** After an overnight market closes, drop yesterday's live result so today's play can start. */
+async function clearFinishedOvernightLiveResults() {
+  const rows = await query(
+    `SELECT id, open_time AS openTime, close_time AS closeTime, result
+     FROM markets
+     WHERE id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'
+       AND result IS NOT NULL`
+  );
+  const nowMins = istMinutes();
+  const ids = (rows || [])
+    .filter((row) => {
+      if (!isOvernightMarket(row.openTime, row.closeTime)) return false;
+      const closeMins = timeToMinutes(row.closeTime);
+      const openMins = timeToMinutes(row.openTime);
+      return nowMins >= closeMins && nowMins < openMins;
+    })
+    .map((row) => row.id);
+  if (!ids.length) return;
+  const placeholders = ids.map((_, i) => `:id${i}`).join(', ');
+  const params = {};
+  ids.forEach((id, i) => {
+    params[`id${i}`] = id;
+  });
   await query(
     `UPDATE markets
      SET result = NULL,
          result_updated_at = NULL
-     WHERE id NOT LIKE 'starline-%'
-       AND id NOT LIKE 'jackpot-%'`
+     WHERE id IN (${placeholders})`,
+    params
   );
   await cache.del('markets:v2');
 }
@@ -72,6 +133,7 @@ async function resetLiveMarketsIfDue({ scrape } = {}) {
     const last = await lastResetGameDate();
 
     if (last === gameDate) {
+      await clearFinishedOvernightLiveResults();
       return { skipped: true, reason: 'already-reset', gameDate };
     }
 
@@ -135,24 +197,23 @@ function startMarketResetJob(scrapeAndStore) {
   run();
 
   cron.schedule(
-    '0 2 * * *',
+    '0 0 * * *',
     () => {
       run();
     },
     { timezone: 'Asia/Kolkata' }
   );
 
-  // Catch a missed 02:00 tick if the process was down.
+  // Catch a missed midnight tick if the process was down.
   cron.schedule(
     '*/2 * * * *',
     () => {
-      if (istMinutes() < MARKET_RESET_MINUTES) return;
       run();
     },
     { timezone: 'Asia/Kolkata' }
   );
 
-  console.log('[market-reset] Scheduled: 02:00 IST daily (history kept)');
+  console.log('[market-reset] Scheduled: 12:00 AM IST daily (history kept)');
 }
 
 module.exports = {

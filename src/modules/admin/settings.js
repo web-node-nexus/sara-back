@@ -1,6 +1,12 @@
 const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const multer = require('multer');
+const { v4: uuidv4 } = require('uuid');
 const { z } = require('zod');
 const { requireAuth, requireRole } = require('../../middleware/auth');
+const { query } = require('../../config/db');
+const { config } = require('../../config/env');
 const {
   getAppSettings,
   updateProfile,
@@ -13,6 +19,8 @@ const {
   updateWithdrawPaymentMethods,
   updateWithdrawTerms,
   updateBidSettings,
+  updateSupportChatSettings,
+  updateHowToPlayVideo,
   withdrawPublicConfig,
   bidPublicConfig,
 } = require('../../services/appSettings');
@@ -23,6 +31,48 @@ const {
 } = require('../../services/calculatorGate');
 
 const router = express.Router();
+
+const howToPlayDir = path.join(__dirname, '../../../uploads/howtoplay');
+fs.mkdirSync(howToPlayDir, { recursive: true });
+
+const howToPlayUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, howToPlayDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').slice(0, 12) || '.mp4';
+      cb(null, `${Date.now()}_${uuidv4()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 80 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const mime = String(file.mimetype || '').toLowerCase();
+    const name = String(file.originalname || '').toLowerCase();
+    const okMime = mime.startsWith('video/') || mime === 'application/octet-stream';
+    const okExt = /\.(mp4|mov|m4v|webm|mkv|3gp)$/i.test(name);
+    if (okMime || okExt) return cb(null, true);
+    const err = new Error('Upload an MP4 / MOV / WEBM video');
+    err.status = 400;
+    err.code = 'INVALID_VIDEO';
+    cb(err);
+  },
+});
+
+function publicUploadUrl(req, folder, filename) {
+  const host = req.get('x-forwarded-host') || req.get('host') || '127.0.0.1:4000';
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .toString()
+    .split(',')[0]
+    .trim();
+  const forwardedPrefix = String(req.headers['x-forwarded-prefix'] || '')
+    .split(',')[0]
+    .trim()
+    .replace(/\/$/, '');
+  const publicBase =
+    config.publicBaseUrl && !/127\.0\.0\.1|localhost/i.test(config.publicBaseUrl)
+      ? config.publicBaseUrl.replace(/\/$/, '')
+      : `${proto}://${host}${forwardedPrefix}`;
+  return `${publicBase}/uploads/${folder}/${filename}`;
+}
 
 router.get(
   '/',
@@ -55,6 +105,30 @@ router.patch(
 
       const settings = await updateProfile(body);
       res.json({ ok: true, settings, message: 'Profile updated' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/support',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          whatsappChatStatus: z.boolean().optional(),
+          supportChatStatus: z.boolean().optional(),
+        })
+        .parse(req.body);
+      const settings = await updateSupportChatSettings(body);
+      res.json({
+        ok: true,
+        settings,
+        message: 'Support screen updated',
+      });
     } catch (err) {
       next(err);
     }
@@ -302,6 +376,106 @@ router.patch(
         .parse(req.body);
       const settings = await updateCalculatorGateSettings(body);
       res.json({ ok: true, settings, message: 'Calculator settings saved' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/how-to-play',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          videoUrl: z.string().max(500).optional(),
+        })
+        .parse(req.body);
+      const settings = await updateHowToPlayVideo(body.videoUrl || '');
+      res.json({
+        ok: true,
+        settings,
+        message: settings.howToPlayVideoUrl
+          ? 'How to Play video saved'
+          : 'How to Play video removed',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/how-to-play-video',
+  requireAuth,
+  requireRole('admin'),
+  (req, res, next) => {
+    howToPlayUpload.single('file')(req, res, (err) => {
+      if (!err) return next();
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({
+          ok: false,
+          error: 'FILE_TOO_LARGE',
+          message: 'Video must be 80 MB or smaller',
+        });
+      }
+      return res.status(err.status || 400).json({
+        ok: false,
+        error: err.code || 'UPLOAD_FAILED',
+        message: err.message || 'Video upload failed',
+      });
+    });
+  },
+  async (req, res, next) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          ok: false,
+          error: 'NO_FILE',
+          message: 'Choose a video file to upload',
+        });
+      }
+      const publicUrl = publicUploadUrl(req, 'howtoplay', req.file.filename);
+      try {
+        await query(
+          `ALTER TABLE media_files
+             MODIFY kind ENUM('image','file','audio','video') NOT NULL`
+        );
+      } catch {
+        /* already migrated */
+      }
+      try {
+        await query(
+          `INSERT INTO media_files
+            (user_id, kind, original_name, mime, size_bytes, storage_path, public_url)
+           VALUES
+            (:userId, 'video', :name, :mime, :size, :path, :url)`,
+          {
+            userId: req.user.id,
+            kind: 'video',
+            name: req.file.originalname || req.file.filename,
+            mime: req.file.mimetype || 'video/mp4',
+            size: req.file.size || null,
+            path: req.file.path,
+            url: publicUrl,
+          }
+        );
+      } catch (insertErr) {
+        if (insertErr.code !== 'WARN_DATA_TRUNCATED' && insertErr.code !== 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD') {
+          console.error('[howtoplay] media_files insert:', insertErr.message);
+        }
+      }
+      const settings = await updateHowToPlayVideo(publicUrl);
+      res.status(201).json({
+        ok: true,
+        settings,
+        uri: publicUrl,
+        name: req.file.originalname || req.file.filename,
+        size: req.file.size,
+        message: 'How to Play video uploaded',
+      });
     } catch (err) {
       next(err);
     }

@@ -7,6 +7,7 @@ const { getAppSettings, validateBidsPayload } = require('../../services/appSetti
 const { validateBidNumbers } = require('../../services/bidNumberRules');
 const { buildBidLedgerNote } = require('../../services/bidLedgerNote');
 const { assertBidWindow } = require('../../services/bidWindow');
+const { toIso } = require('../../utils/toIso');
 
 const router = express.Router();
 
@@ -28,7 +29,10 @@ router.get('/mine', requireAuth, async (req, res, next) => {
     );
     res.json({
       ok: true,
-      items: rows,
+      items: rows.map((row) => ({
+        ...row,
+        createdAt: toIso(row.createdAt),
+      })),
       nextCursor: rows.length ? rows[rows.length - 1].id : null,
     });
   } catch (err) {

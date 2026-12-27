@@ -6,9 +6,17 @@
  */
 const { query } = require('../config/db');
 const { todayStrIST, nowMinutesIST } = require('../utils/istTime');
-const { istDayBounds, toMysqlDatetime } = require('../utils/istDate');
+const { istDayBounds, toMysqlDatetime, shiftIstDate } = require('../utils/istDate');
 const { getAppSettings } = require('../services/appSettings');
 const { declareJackpotResult } = require('../services/declareJackpotResult');
+const {
+  parseCloseMinutes,
+  isSlotResultDue,
+  isJackpotDeclaredResult,
+  pickTiedLeast,
+  normalizeRecentResults,
+  isRecentRepeat,
+} = require('../utils/slotTime');
 
 function jodiKey(n) {
   return String(n).padStart(2, '0');
@@ -21,18 +29,37 @@ function normalizeBidJodi(number) {
   return '';
 }
 
-function pickLeastJodi(totals) {
-  let best = '00';
-  let bestAmt = totals['00'] ?? 0;
-  for (let i = 1; i <= 99; i++) {
+function pickLeastJodi(totals, recentResults = []) {
+  const forbidden = new Set(normalizeRecentResults(recentResults));
+  const entries = Array.from({ length: 100 }, (_, i) => {
     const jodi = jodiKey(i);
-    const amt = totals[jodi] ?? 0;
-    if (amt < bestAmt) {
-      best = jodi;
-      bestAmt = amt;
+    return { value: jodi, amount: totals[jodi] ?? 0 };
+  });
+  const allowed = entries.filter((entry) => !forbidden.has(entry.value));
+  return pickTiedLeast(allowed.length ? allowed : entries);
+}
+
+async function loadRecentJackpotResults(slotId, date) {
+  const rows = await query(
+    `SELECT market_id AS slotId,
+            DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate,
+            result
+     FROM market_daily
+     WHERE market_id LIKE 'jackpot-%'
+       AND result_declared = 1
+     ORDER BY COALESCE(result_updated_at, last_seen_at, first_seen_at) DESC, id DESC
+     LIMIT 24`
+  );
+  const recent = [];
+  for (const row of rows) {
+    if (String(row.slotId) === String(slotId) && String(row.resultDate) === String(date)) {
+      continue;
     }
+    if (!isJackpotDeclaredResult(row.result)) continue;
+    recent.push(String(row.result).replace(/\D/g, '').padStart(2, '0'));
+    if (recent.length >= 2) break;
   }
-  return best;
+  return recent;
 }
 
 function emptyTotals() {
@@ -71,7 +98,13 @@ async function declareSlot(slot, today, opts = {}) {
     totals[jodi] += Number(b.points) || 0;
   }
 
-  const jodi = forcedJodi || pickLeastJodi(totals);
+  const recentResults = forcedJodi
+    ? []
+    : await loadRecentJackpotResults(slot.id, today);
+  let jodi = forcedJodi || pickLeastJodi(totals, recentResults);
+  if (!forcedJodi && isRecentRepeat(jodi, recentResults)) {
+    jodi = pickLeastJodi(totals, recentResults);
+  }
   const out = await declareJackpotResult({
     slotId: slot.id,
     result: jodi,
@@ -85,37 +118,60 @@ async function declareSlot(slot, today, opts = {}) {
   return out;
 }
 
-async function runJackpotResultsOnce() {
-  const settings = await getAppSettings();
-  if (settings.jackpotAutoResult === false) return;
-
-  const today = todayStrIST();
-  const nowM = nowMinutesIST();
+async function declareDueJackpotSlots(date, { isToday, nowM }) {
   const slots = await query(
     `SELECT id, name, close_minutes AS closeMinutes
      FROM jackpot_slots WHERE is_active = 1`
   );
 
   for (const slot of slots) {
-    const closeM = Number(slot.closeMinutes);
-    if (!Number.isFinite(closeM) || nowM < closeM + 5) continue;
+    const closeM = parseCloseMinutes(slot.closeMinutes);
+    if (
+      !isSlotResultDue({
+        closeMinutes: closeM,
+        nowMinutes: nowM,
+        isToday,
+      })
+    ) {
+      continue;
+    }
 
     const existing = await query(
-      `SELECT id FROM market_daily
+      `SELECT id, result, result_declared AS resultDeclared
+       FROM market_daily
        WHERE market_id = :slotId
-         AND result_date = :today
-         AND result_declared = 1
+         AND DATE_FORMAT(result_date, '%Y-%m-%d') = :date
        LIMIT 1`,
-      { slotId: slot.id, today }
+      { slotId: slot.id, date }
     );
-    if (existing.length) continue;
+    const row = existing[0];
+    if (
+      row &&
+      Number(row.resultDeclared) === 1 &&
+      isJackpotDeclaredResult(row.result)
+    ) {
+      continue;
+    }
 
     try {
-      await declareSlot(slot, today);
+      await declareSlot(slot, date);
     } catch (err) {
-      console.error(`[jackpot] declare failed ${slot.id}:`, err.message);
+      console.error(`[jackpot] declare failed ${slot.id} ${date}:`, err.message);
     }
   }
+}
+
+async function runJackpotResultsOnce() {
+  const settings = await getAppSettings();
+  if (settings.jackpotAutoResult === false) return;
+
+  const today = todayStrIST();
+  const nowM = nowMinutesIST();
+  await declareDueJackpotSlots(shiftIstDate(today, -1), {
+    isToday: false,
+    nowM,
+  });
+  await declareDueJackpotSlots(today, { isToday: true, nowM });
 }
 
 function startJackpotJob() {
@@ -125,8 +181,8 @@ function startJackpotJob() {
     );
   };
   tick();
-  setInterval(tick, 60_000);
-  console.log('[jackpot] Auto-result job every 60s (+5 min after close)');
+  setInterval(tick, 15_000);
+  console.log('[jackpot] Auto-result job every 15s (+5 min after slot time)');
 }
 
 module.exports = {
@@ -134,4 +190,5 @@ module.exports = {
   runJackpotResultsOnce,
   declareSlot,
   pickLeastJodi,
+  loadRecentJackpotResults,
 };

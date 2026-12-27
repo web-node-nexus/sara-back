@@ -7,7 +7,14 @@
  */
 const { query, withTransaction } = require('../config/db');
 const { todayStrIST, nowMinutesIST } = require('../utils/istTime');
-const { istDayBounds, toMysqlDatetime } = require('../utils/istDate');
+const { istDayBounds, toMysqlDatetime, shiftIstDate } = require('../utils/istDate');
+const {
+  parseCloseMinutes,
+  isSlotResultDue,
+  pickTiedLeast,
+  normalizeRecentResults,
+  isRecentRepeat,
+} = require('../utils/slotTime');
 const { notifyResultToAllPlayersAsync } = require('../services/pushNotifications');
 const { getAppSettings } = require('../services/appSettings');
 const { payoutFor } = require('../services/gameRates');
@@ -37,32 +44,92 @@ function bidAnks(gameId, number) {
 }
 
 function pickLeastAnk(totals) {
-  let best = 0;
-  let bestAmt = totals[0] ?? 0;
-  for (let d = 1; d <= 9; d++) {
-    const amt = totals[d] ?? 0;
-    if (amt < bestAmt) {
-      best = d;
-      bestAmt = amt;
-    }
-  }
-  return best;
+  return pickTiedLeast(
+    Array.from({ length: 10 }, (_, d) => ({
+      value: d,
+      amount: totals[d] ?? 0,
+    }))
+  );
 }
 
-function pickLeastPana(ank, panaTotals) {
+function pickLeastPana(ank, panaTotals, recentResults = []) {
   const panas = panasForAnk(ank);
   if (!panas.length) return null;
-  let best = panas[0];
-  let bestAmt = panaTotals[best] ?? 0;
-  for (let i = 1; i < panas.length; i++) {
-    const pana = panas[i];
-    const amt = panaTotals[pana] ?? 0;
-    if (amt < bestAmt) {
-      best = pana;
-      bestAmt = amt;
+  const forbidden = new Set(normalizeRecentResults(recentResults));
+  const allowed = panas.filter(
+    (pana) => !forbidden.has(formatStarlineResult(pana, ank))
+  );
+  const pool = allowed.length ? allowed : panas;
+  return pickTiedLeast(
+    pool.map((pana) => ({
+      value: pana,
+      amount: panaTotals[pana] ?? 0,
+    }))
+  );
+}
+
+function rankedAnks(ankTotals) {
+  return Array.from({ length: 10 }, (_, d) => d).sort((a, b) => {
+    const diff = (ankTotals[a] ?? 0) - (ankTotals[b] ?? 0);
+    return diff !== 0 ? diff : a - b;
+  });
+}
+
+function pickStarlineOutcome(ankTotals, panaTotals, recentResults = [], forcedDigit = null) {
+  const recent = normalizeRecentResults(recentResults);
+  const preferredAnk =
+    forcedDigit != null ? forcedDigit : pickLeastAnk(ankTotals);
+  const ankOrder =
+    forcedDigit != null
+      ? [forcedDigit]
+      : [
+          preferredAnk,
+          ...rankedAnks(ankTotals).filter((ank) => ank !== preferredAnk),
+        ];
+
+  for (const ank of ankOrder) {
+    const pana = pickLeastPana(ank, panaTotals, recent);
+    if (!pana) continue;
+    const display = formatStarlineResult(pana, ank);
+    if (!isRecentRepeat(display, recent)) {
+      return { openDigit: ank, openPana: pana, resultDisplay: display };
     }
   }
-  return best;
+
+  if (forcedDigit != null) {
+    return pickStarlineOutcome(ankTotals, panaTotals, recentResults, null);
+  }
+
+  const fallbackAnk = pickLeastAnk(ankTotals);
+  const fallbackPana = pickLeastPana(fallbackAnk, panaTotals);
+  return {
+    openDigit: fallbackAnk,
+    openPana: fallbackPana,
+    resultDisplay: formatStarlineResult(fallbackPana, fallbackAnk),
+  };
+}
+
+async function loadRecentStarlineResults(slotId, date) {
+  const rows = await query(
+    `SELECT slot_id AS slotId,
+            DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate,
+            result_display AS result
+     FROM starline_results
+     ORDER BY declared_at DESC, id DESC
+     LIMIT 24`
+  );
+  const recent = [];
+  for (const row of rows) {
+    if (String(row.slotId) === String(slotId) && String(row.resultDate) === String(date)) {
+      continue;
+    }
+    if (isDummyStarlineResult(row.result)) continue;
+    const pana = parseStarlinePana(row.result);
+    if (!pana) continue;
+    recent.push(formatStarlineResult(pana, panaAnk(pana)));
+    if (recent.length >= 2) break;
+  }
+  return recent;
 }
 
 function formatStarlineResult(pana, openDigit) {
@@ -174,9 +241,24 @@ async function declareSlot(slot, today, opts = {}) {
   const pendingBids = allBids.filter((b) => b.status === 'pending');
   const { ankTotals, panaTotals } = tallyBids(allBids);
 
-  const openDigit =
+  const recentResults =
+    opts.avoidRecent && !forcedPana
+      ? await loadRecentStarlineResults(slot.id, today)
+      : [];
+
+  let openDigit =
     forcedDigit != null ? forcedDigit : pickLeastAnk(ankTotals);
-  const openPana = forcedPana || pickLeastPana(openDigit, panaTotals);
+  let openPana = forcedPana || pickLeastPana(openDigit, panaTotals, recentResults);
+  if (!forcedPana && opts.avoidRecent) {
+    const picked = pickStarlineOutcome(
+      ankTotals,
+      panaTotals,
+      recentResults,
+      forcedDigit
+    );
+    openDigit = picked.openDigit;
+    openPana = picked.openPana;
+  }
   if (!openPana) {
     throw new Error(`No chart pana for ank ${openDigit}`);
   }
@@ -284,26 +366,29 @@ async function declareSlot(slot, today, opts = {}) {
   };
 }
 
-async function runStarlineResultsOnce() {
-  const settings = await getAppSettings();
-  if (!settings.starlineAutoResult) return;
-
-  const today = todayStrIST();
-  const nowM = nowMinutesIST();
+async function declareDueStarlineSlots(date, { isToday, nowM }) {
   const slots = await query(
     `SELECT id, name, close_minutes AS closeMinutes
      FROM starline_slots WHERE is_active = 1`
   );
 
   for (const slot of slots) {
-    const closeM = Number(slot.closeMinutes);
-    if (!Number.isFinite(closeM) || nowM < closeM + 5) continue;
+    const closeM = parseCloseMinutes(slot.closeMinutes);
+    if (
+      !isSlotResultDue({
+        closeMinutes: closeM,
+        nowMinutes: nowM,
+        isToday,
+      })
+    ) {
+      continue;
+    }
 
     const existing = await query(
       `SELECT id, open_digit AS openDigit, result_display AS result
        FROM starline_results
-       WHERE slot_id = :slotId AND result_date = :today LIMIT 1`,
-      { slotId: slot.id, today }
+       WHERE slot_id = :slotId AND result_date = :date LIMIT 1`,
+      { slotId: slot.id, date }
     );
     const current = existing[0];
     if (current && !isDummyStarlineResult(current.result)) continue;
@@ -315,15 +400,28 @@ async function runStarlineResultsOnce() {
           : dummyResultDigit(current?.result);
       await declareSlot(
         slot,
-        today,
+        date,
         keepDigit != null && Number.isFinite(keepDigit)
-          ? { openDigit: keepDigit }
-          : {}
+          ? { openDigit: keepDigit, avoidRecent: true }
+          : { avoidRecent: true }
       );
     } catch (err) {
-      console.error(`[starline] declare failed ${slot.id}:`, err.message);
+      console.error(`[starline] declare failed ${slot.id} ${date}:`, err.message);
     }
   }
+}
+
+async function runStarlineResultsOnce() {
+  const settings = await getAppSettings();
+  if (!settings.starlineAutoResult) return;
+
+  const today = todayStrIST();
+  const nowM = nowMinutesIST();
+  await declareDueStarlineSlots(shiftIstDate(today, -1), {
+    isToday: false,
+    nowM,
+  });
+  await declareDueStarlineSlots(today, { isToday: true, nowM });
 }
 
 function startStarlineJob() {
@@ -333,8 +431,8 @@ function startStarlineJob() {
     );
   };
   tick();
-  setInterval(tick, 60_000);
-  console.log('[starline] Auto-result job every 60s (+5 min after close)');
+  setInterval(tick, 15_000);
+  console.log('[starline] Auto-result job every 15s (+5 min after slot time)');
 }
 
 module.exports = {
@@ -343,6 +441,7 @@ module.exports = {
   declareSlot,
   pickLeastAnk,
   pickLeastPana,
+  pickStarlineOutcome,
   isWinningBid,
   isDummyStarlineResult,
 };

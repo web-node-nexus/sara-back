@@ -4,6 +4,7 @@ const {
   sendToTokenList,
 } = require('./pushNotifications');
 const { isKindEnabled } = require('./notificationSettings');
+const { ensureNotificationsEnabledColumn } = require('./userNotificationPrefs');
 
 function mapHistoryRow(r) {
   return {
@@ -87,8 +88,7 @@ async function notifySystemEvent({
     return { sent: 0, skipped: 'disabled' };
   }
 
-  await insertUserNotification({ userId, title, message, kind });
-
+  // In-app bell is admin broadcasts only. System events stay as phone push.
   return sendToUser({
     recipientUserId: userId,
     title,
@@ -104,29 +104,12 @@ function notifySystemEventAsync(opts) {
   );
 }
 
-/** Inbox copy of a declared result (FCM is sent separately). */
-async function fanoutResultInbox({ title, message }) {
-  if (!(await isKindEnabled('result'))) return { sent: 0, skipped: 'disabled' };
-  const ids = await getActivePlayerIds();
-  if (!ids.length) return { sent: 0, skipped: 'no_users' };
-  const titleS = String(title || 'Market Result').slice(0, 255);
-  const msgS = String(message || '');
-  for (let i = 0; i < ids.length; i += 80) {
-    const chunk = ids.slice(i, i + 80);
-    const values = chunk
-      .map((_, idx) => `(:u${idx}, :title, :message, 'result')`)
-      .join(',');
-    const params = { title: titleS, message: msgS };
-    chunk.forEach((id, idx) => {
-      params[`u${idx}`] = id;
-    });
-    await query(
-      `INSERT INTO user_notifications (user_id, title, message, kind)
-       VALUES ${values}`,
-      params
-    );
-  }
-  return { sent: ids.length };
+/**
+ * Result alerts stay on the phone push only.
+ * The in-app notification icon lists admin messages, so results are not stored there.
+ */
+async function fanoutResultInbox() {
+  return { sent: 0, skipped: 'inbox_admin_only' };
 }
 
 function fanoutResultInboxAsync(opts) {
@@ -152,11 +135,16 @@ async function getActivePlayerIds(userId = null) {
 
 async function getTokensForUsers(userIds) {
   if (!userIds.length) return [];
+  await ensureNotificationsEnabledColumn();
   const placeholders = userIds.map((_, i) => `:u${i}`).join(',');
   const params = Object.fromEntries(userIds.map((id, i) => [`u${i}`, id]));
   const rows = await query(
-    `SELECT DISTINCT token FROM device_tokens
-     WHERE is_active = 1 AND user_id IN (${placeholders})`,
+    `SELECT DISTINCT dt.token
+     FROM device_tokens dt
+     INNER JOIN users u ON u.id = dt.user_id
+     WHERE dt.is_active = 1
+       AND dt.user_id IN (${placeholders})
+       AND COALESCE(u.notifications_enabled, 1) = 1`,
     params
   );
   return rows.map((r) => r.token).filter(Boolean);
@@ -274,6 +262,26 @@ async function deleteHistoryIds(ids) {
   if (!list.length) return { deleted: 0 };
   const placeholders = list.map((_, i) => `:id${i}`).join(',');
   const params = Object.fromEntries(list.map((id, i) => [`id${i}`, id]));
+  const historyRows = await query(
+    `SELECT id, title, message FROM notification_history WHERE id IN (${placeholders})`,
+    params
+  );
+  // Remove player inbox copies first so users lose the message with admin history.
+  await query(
+    `DELETE FROM user_notifications WHERE history_id IN (${placeholders})`,
+    params
+  );
+  // Older sends may have been stored before history_id was linked.
+  for (const row of historyRows) {
+    await query(
+      `DELETE FROM user_notifications
+       WHERE kind = 'admin'
+         AND history_id IS NULL
+         AND title = :title
+         AND message = :message`,
+      { title: row.title, message: row.message }
+    );
+  }
   await query(
     `DELETE FROM notification_history WHERE id IN (${placeholders})`,
     params
@@ -287,7 +295,7 @@ async function listUserNotifications(userId, limit = 50) {
     `SELECT id, title, message, kind, is_read AS isRead,
             DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
      FROM user_notifications
-     WHERE user_id = :userId
+     WHERE user_id = :userId AND kind = 'admin' AND is_read = 0
      ORDER BY id DESC
      LIMIT ${lim}`,
     { userId }
@@ -297,15 +305,15 @@ async function listUserNotifications(userId, limit = 50) {
     title: r.title,
     message: r.message,
     kind: r.kind,
-    isRead: !!r.isRead,
+    isRead: false,
     createdAt: r.createdAt,
   }));
 }
 
 async function markNotificationRead(userId, notificationId) {
   await query(
-    `UPDATE user_notifications SET is_read = 1
-     WHERE id = :id AND user_id = :userId`,
+    `DELETE FROM user_notifications
+     WHERE id = :id AND user_id = :userId AND kind = 'admin'`,
     { id: notificationId, userId }
   );
   return { ok: true };
@@ -313,7 +321,8 @@ async function markNotificationRead(userId, notificationId) {
 
 async function markAllNotificationsRead(userId) {
   await query(
-    `UPDATE user_notifications SET is_read = 1 WHERE user_id = :userId`,
+    `DELETE FROM user_notifications
+     WHERE user_id = :userId AND kind = 'admin'`,
     { userId }
   );
   return { ok: true };
@@ -322,7 +331,7 @@ async function markAllNotificationsRead(userId) {
 async function countUnread(userId) {
   const rows = await query(
     `SELECT COUNT(*) AS c FROM user_notifications
-     WHERE user_id = :userId AND is_read = 0`,
+     WHERE user_id = :userId AND kind = 'admin' AND is_read = 0`,
     { userId }
   );
   return Number(rows[0]?.c || 0);

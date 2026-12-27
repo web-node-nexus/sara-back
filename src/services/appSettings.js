@@ -6,8 +6,11 @@ const CACHE_KEY = 'app:settings';
 const DEFAULTS = {
   callNumber: '',
   whatsappNumber: '',
+  whatsappChatStatus: true,
+  supportChatStatus: true,
   telegramLink: '',
   website: '',
+  howToPlayVideoUrl: '',
   welcomeBonus: 0,
   gameStatus: true,
   autoApprove: true,
@@ -95,14 +98,20 @@ function mapRow(row) {
   return {
     callNumber: row.call_number || '',
     whatsappNumber: row.whatsapp_number || '',
+    whatsappChatStatus:
+      row.whatsapp_chat_status == null ? true : !!row.whatsapp_chat_status,
+    supportChatStatus:
+      row.support_chat_status == null ? true : !!row.support_chat_status,
     telegramLink: row.telegram_link || '',
     website: row.website || '',
+    howToPlayVideoUrl: row.how_to_play_video_url || '',
     welcomeBonus: Number(row.welcome_bonus || 0),
     gameStatus: !!row.game_status,
     autoApprove: !!row.auto_approve,
     autoResult: !!row.auto_result,
     disawarAutoResult: !!row.disawar_auto_result,
-    starlineAutoResult: !!row.starline_auto_result,
+    starlineAutoResult:
+      row.starline_auto_result == null ? true : !!row.starline_auto_result,
     jackpotAutoResult:
       row.jackpot_auto_result == null ? true : !!row.jackpot_auto_result,
     autoDepositStatus: row.auto_deposit_status == null ? true : !!row.auto_deposit_status,
@@ -150,6 +159,44 @@ async function ensureJackpotAutoColumn() {
   }
 }
 
+async function ensureHowToPlayColumn() {
+  try {
+    await query(`SELECT how_to_play_video_url FROM app_settings LIMIT 1`);
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    await query(
+      `ALTER TABLE app_settings
+         ADD COLUMN how_to_play_video_url VARCHAR(500) NULL`
+    );
+  }
+}
+
+async function ensureSupportChatColumns() {
+  try {
+    await query(
+      `SELECT whatsapp_chat_status, support_chat_status FROM app_settings LIMIT 1`
+    );
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    try {
+      await query(
+        `ALTER TABLE app_settings
+           ADD COLUMN whatsapp_chat_status TINYINT(1) NOT NULL DEFAULT 1`
+      );
+    } catch (alterErr) {
+      if (alterErr.code !== 'ER_DUP_FIELDNAME') throw alterErr;
+    }
+    try {
+      await query(
+        `ALTER TABLE app_settings
+           ADD COLUMN support_chat_status TINYINT(1) NOT NULL DEFAULT 1`
+      );
+    } catch (alterErr) {
+      if (alterErr.code !== 'ER_DUP_FIELDNAME') throw alterErr;
+    }
+  }
+}
+
 async function getAppSettings() {
   const cached = await cache.get(CACHE_KEY);
   if (cached) return cached;
@@ -158,6 +205,16 @@ async function getAppSettings() {
     await ensureJackpotAutoColumn();
   } catch (err) {
     console.error('[settings] jackpot_auto_result column:', err.message);
+  }
+  try {
+    await ensureSupportChatColumns();
+  } catch (err) {
+    console.error('[settings] support chat columns:', err.message);
+  }
+  try {
+    await ensureHowToPlayColumn();
+  } catch (err) {
+    console.error('[settings] how_to_play_video_url column:', err.message);
   }
 
   const rows = await query(`SELECT * FROM app_settings WHERE id = 1 LIMIT 1`);
@@ -180,6 +237,17 @@ async function updateProfile(fields) {
       telegramLink: fields.telegramLink?.trim() || null,
       website: fields.website?.trim() || null,
     }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
+async function updateHowToPlayVideo(videoUrl) {
+  await ensureHowToPlayColumn();
+  const url = String(videoUrl || '').trim();
+  await query(
+    `UPDATE app_settings SET how_to_play_video_url = :url WHERE id = 1`,
+    { url: url || null }
   );
   await invalidateCache();
   return getAppSettings();
@@ -470,6 +538,51 @@ async function validateWithdrawRequest(settings, input, userId) {
   return { ok: true, todayCount };
 }
 
+async function updateSupportChatSettings(fields) {
+  await ensureSupportChatColumns();
+  await invalidateCache();
+  const current = await getAppSettings();
+  const whatsappChatStatus =
+    fields.whatsappChatStatus !== undefined
+      ? !!fields.whatsappChatStatus
+      : current.whatsappChatStatus !== false;
+  const supportChatStatus =
+    fields.supportChatStatus !== undefined
+      ? !!fields.supportChatStatus
+      : current.supportChatStatus !== false;
+
+  if (!whatsappChatStatus && !supportChatStatus) {
+    const err = new Error(
+      'WhatsApp Chat and Support Chat cannot both be off'
+    );
+    err.status = 400;
+    err.code = 'SUPPORT_CHANNEL_REQUIRED';
+    throw err;
+  }
+
+  await query(
+    `UPDATE app_settings SET
+       whatsapp_chat_status = :whatsappChatStatus,
+       support_chat_status = :supportChatStatus
+     WHERE id = 1`,
+    {
+      whatsappChatStatus: whatsappChatStatus ? 1 : 0,
+      supportChatStatus: supportChatStatus ? 1 : 0,
+    }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
+function supportPublicConfig(settings) {
+  const whatsappChat = settings.whatsappChatStatus !== false;
+  const supportChat = settings.supportChatStatus !== false;
+  return {
+    whatsappChat: whatsappChat || !supportChat,
+    supportChat: supportChat || !whatsappChat,
+  };
+}
+
 async function updateBidSettings(fields) {
   const min = Math.max(1, Number(fields.minBid) || 1);
   const max = Math.max(min, Number(fields.maxBid) || min);
@@ -570,6 +683,9 @@ module.exports = {
   updateWithdrawPaymentMethods,
   updateWithdrawTerms,
   updateBidSettings,
+  updateSupportChatSettings,
+  updateHowToPlayVideo,
+  supportPublicConfig,
   validateDepositAmount,
   validateWithdrawRequest,
   validateBidPoints,

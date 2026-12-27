@@ -9,6 +9,7 @@ const ADMIN_SCREENS = [
   { key: 'profit', label: 'Profit Loss', icon: 'trending-up-outline' },
   { key: 'resultReport', label: 'Result & Report', icon: 'bar-chart-outline' },
   { key: 'resultDummy', label: 'Result Dummy', icon: 'copy-outline' },
+  { key: 'resultStarline', label: 'Starline / Jackpot Result', icon: 'star-outline' },
   { key: 'reportGeneration', label: 'Report Generation', icon: 'document-text-outline' },
   { key: 'profitStarline', label: 'Profit Loss Starline', icon: 'trending-up-outline' },
   { key: 'winStarline', label: 'Win History Starline', icon: 'time-outline' },

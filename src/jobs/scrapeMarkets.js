@@ -18,6 +18,7 @@ const { config } = require('../config/env');
 const { upsertMarketDaily, isDeclaredResult } = require('../services/marketDaily');
 const {
   marketGameDateString,
+  marketGameDateForMarket,
   shiftIstDate,
 } = require('../utils/istDate');
 const { parseMatkaResult } = require('../utils/matkaResult');
@@ -185,7 +186,7 @@ function normalizeResult(result) {
     .toLowerCase();
 }
 
-/** Yesterday's full result still on the scrape site after 02:00 reset. */
+/** Yesterday's full result still on the scrape site after midnight reset. */
 async function isStalePreviousDayResult(marketId, scrapedResult, gameDate) {
   if (!isDeclaredResult(scrapedResult)) return false;
   const parsed = parseMatkaResult(scrapedResult);
@@ -284,13 +285,14 @@ async function scrapeAndStore() {
 
     const resultVal = (row.result || '').trim() || null;
     const allowAutoResult = canAutoResultForMarket(appSettings, row.market, id);
-    const stale = allowAutoResult
-      ? await isStalePreviousDayResult(id, resultVal, todayIst)
-      : false;
-    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
     const { openTime, closeTime } = parseOpenClose(row.timing);
     const openSql = openTime || '10:00:00';
     const closeSql = closeTime || '23:00:00';
+    const marketDate = marketGameDateForMarket(openSql, closeSql);
+    const stale = allowAutoResult
+      ? await isStalePreviousDayResult(id, resultVal, marketDate)
+      : false;
+    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
 
     try {
       const existing = await query(
@@ -313,6 +315,7 @@ async function scrapeAndStore() {
         closeTime: closeTime || null,
         scrapeTiming: row.timing || null,
         result: effectiveResult,
+        resultDate: marketDate,
       });
       dailyUpserts++;
 
@@ -326,7 +329,7 @@ async function scrapeAndStore() {
           marketId: id,
           marketName: row.market.trim(),
           result: dailyOut.result,
-          resultDate: dailyOut.resultDate || todayIst,
+          resultDate: dailyOut.resultDate || marketDate,
         });
       }
 
@@ -336,7 +339,7 @@ async function scrapeAndStore() {
             marketId: id,
             marketName: row.market.trim(),
             result: dailyOut.result,
-            resultDate: dailyOut.resultDate || todayIst,
+            resultDate: dailyOut.resultDate || marketDate,
           });
         } catch (settleErr) {
           console.error(`[scraper] Settle failed for ${id}:`, settleErr.message);

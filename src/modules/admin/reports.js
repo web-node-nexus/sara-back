@@ -9,6 +9,12 @@ const {
   toMysqlDatetime,
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
+const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const { syncBidLedgerAfterUpdate } = require('../../services/bidLedgerSync');
+const {
+  marketGameDateString,
+  marketGameDateForMarket,
+} = require('../../utils/istDate');
 
 const router = express.Router();
 
@@ -50,24 +56,37 @@ router.get(
   requireRole('admin'),
   async (req, res, next) => {
     try {
-      const date = String(
-        req.query.date || require('../../utils/istDate').marketGameDateString()
-      ).slice(0, 10);
+      const date = String(req.query.date || marketGameDateString()).slice(0, 10);
+      const liveDate = marketGameDateString();
       const rows = await query(
         `SELECT m.id, m.name, m.open_time AS openTimeRaw, m.close_time AS closeTimeRaw,
-                m.source, m.is_active AS isActive, m.sort_order AS sortOrder,
-                md.result, md.result_declared AS resultDeclared
+                m.source, m.is_active AS isActive, m.sort_order AS sortOrder
          FROM markets m
-         LEFT JOIN market_daily md
-           ON md.market_id = m.id AND md.result_date = :date
          WHERE m.id NOT LIKE 'starline-%'
            AND m.id NOT LIKE 'jackpot-%'
-         ORDER BY m.open_time ASC, m.name ASC`,
-        { date }
+         ORDER BY m.open_time ASC, m.name ASC`
+      );
+      const dailyRows = await query(
+        `SELECT market_id AS marketId, result, result_declared AS resultDeclared,
+                DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate
+         FROM market_daily
+         WHERE result_date IN (:date, :prevDate)`,
+        {
+          date,
+          prevDate: require('../../utils/istDate').shiftIstDate(date, -1),
+        }
+      );
+      const dailyByKey = new Map(
+        (dailyRows || []).map((d) => [`${d.marketId}|${d.resultDate}`, d])
       );
 
       const items = rows.map((r) => {
-        const parsed = parseMatkaResult(r.result);
+        const rowDate =
+          date === liveDate
+            ? marketGameDateForMarket(r.openTimeRaw, r.closeTimeRaw)
+            : date;
+        const daily = dailyByKey.get(`${r.id}|${rowDate}`) || {};
+        const parsed = parseMatkaResult(daily.result);
         return {
           id: r.id,
           name: r.name,
@@ -75,12 +94,13 @@ router.get(
           closeTime: formatAmPm(r.closeTimeRaw),
           source: r.source,
           play: !!r.isActive,
-          result: r.result || null,
-          resultDeclared: !!r.resultDeclared,
-          openResult: parsed.hasOpen ? parsed.openText || r.result : null,
+          result: daily.result || null,
+          resultDeclared: !!daily.resultDeclared,
+          openResult: parsed.hasOpen ? parsed.openText || daily.result : null,
           closeResult: parsed.hasClose ? parsed.closeText : null,
           hasOpen: parsed.hasOpen,
           hasClose: parsed.hasClose,
+          gameDate: rowDate,
         };
       });
 
@@ -106,16 +126,24 @@ router.get(
       const date = String(req.query.date || istDateString()).slice(0, 10);
       const kind = String(req.query.kind || 'starline').toLowerCase();
       const isJackpot = kind === 'jackpot';
-      const slotTable = isJackpot ? 'jackpot_slots' : 'starline_slots';
 
       let rows;
       if (isJackpot) {
         rows = await query(
           `SELECT s.id, s.name, s.time_label AS timeLabel, s.is_active AS isActive,
                   s.sort_order AS sortOrder, s.close_minutes AS closeMinutes,
-                  NULL AS result, NULL AS openDigit, NULL AS declaredAt
-           FROM ${slotTable} s
-           ORDER BY s.sort_order ASC, s.close_minutes ASC`
+                  md.result AS result, NULL AS openDigit,
+                  md.result_updated_at AS declaredAt
+           FROM jackpot_slots s
+           LEFT JOIN market_daily md
+             ON md.market_id = s.id
+            AND DATE_FORMAT(md.result_date, '%Y-%m-%d') = :date
+            AND (
+              md.result_declared = 1
+              OR md.result REGEXP '^[0-9]{1,2}$'
+            )
+           ORDER BY s.sort_order ASC, s.close_minutes ASC`,
+          { date }
         );
       } else {
         rows = await query(
@@ -138,6 +166,10 @@ router.get(
         play: !!r.isActive,
         result: r.result || null,
         openDigit: r.openDigit != null ? Number(r.openDigit) : null,
+        openPana: (() => {
+          const m = String(r.result || '').trim().match(/^(\d{3})\s*[-–]\s*\d$/);
+          return m ? m[1] : null;
+        })(),
         hasResult: !!(r.result && String(r.result).trim()),
         declaredAt: r.declaredAt || null,
       }));
@@ -600,7 +632,9 @@ router.get(
       ).slice(0, 10);
       const marketId = String(req.query.marketId || '').trim();
       const params = { date };
-      let where = 'md.result_date = :date';
+      let where = `md.result_date = :date
+         AND md.market_id NOT LIKE 'starline-%'
+         AND md.market_id NOT LIKE 'jackpot-%'`;
       if (marketId) {
         where += ' AND md.market_id = :marketId';
         params.marketId = marketId;
@@ -619,14 +653,54 @@ router.get(
          ORDER BY md.open_time IS NULL, md.open_time, md.market_name`,
         params
       );
+      const items = rows.map((r) => ({
+        ...r,
+        resultDeclared: Number(r.resultDeclared) === 1,
+        source: r.source || (String(r.marketId).startsWith('jackpot-') ? 'jackpot' : 'scrape'),
+      }));
+
+      if (!marketId) {
+        const starlineRows = await query(
+          `SELECT s.id AS marketId, s.name AS marketName,
+                  :date AS resultDate, NULL AS openTime, NULL AS closeTime,
+                  NULL AS scrapeTiming, r.result_display AS result,
+                  CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS resultDeclared,
+                  r.declared_at AS firstSeenAt, r.declared_at AS lastSeenAt,
+                  r.declared_at AS resultUpdatedAt,
+                  'starline' AS source
+           FROM starline_slots s
+           LEFT JOIN starline_results r
+             ON r.slot_id = s.id AND r.result_date = :date
+           ORDER BY s.sort_order ASC, s.close_minutes ASC`,
+          { date }
+        );
+        const jackpotRows = await query(
+          `SELECT s.id AS marketId, s.name AS marketName,
+                  :date AS resultDate, NULL AS openTime, NULL AS closeTime,
+                  NULL AS scrapeTiming, md.result AS result,
+                  CASE WHEN md.result_declared = 1 THEN 1 ELSE 0 END AS resultDeclared,
+                  md.first_seen_at AS firstSeenAt, md.last_seen_at AS lastSeenAt,
+                  md.result_updated_at AS resultUpdatedAt,
+                  'jackpot' AS source
+           FROM jackpot_slots s
+           LEFT JOIN market_daily md
+             ON md.market_id = s.id AND md.result_date = :date
+           ORDER BY s.sort_order ASC, s.close_minutes ASC`,
+          { date }
+        );
+        for (const r of [...starlineRows, ...jackpotRows]) {
+          items.push({
+            ...r,
+            resultDeclared: Number(r.resultDeclared) === 1,
+            source: r.source,
+          });
+        }
+      }
+
       res.json({
         ok: true,
         date,
-        items: rows.map((r) => ({
-          ...r,
-          resultDeclared: Number(r.resultDeclared) === 1,
-          source: r.source || 'scrape',
-        })),
+        items,
       });
     } catch (err) {
       next(err);
@@ -739,18 +813,18 @@ router.get(
 
       let typeSql = '';
       if (type === 'win') typeSql = `AND l.type = 'win'`;
-      else if (type === 'add') typeSql = `AND l.type IN ('deposit', 'adjust')`;
+      else if (type === 'add') typeSql = `AND ${ADD_FUND_SQL}`;
       else if (type === 'withdraw') typeSql = `AND l.type = 'withdraw'`;
       else if (type === 'bid') typeSql = `AND l.type = 'bid'`;
 
       const rows = await query(
-        `SELECT id, type, amount, balance_after AS balanceAfter,
-                note, ref_type AS refType, ref_id AS refId,
-                created_at AS createdAt
+        `SELECT l.id, l.type, l.amount, l.balance_after AS balanceAfter,
+                l.note, l.ref_type AS refType, l.ref_id AS refId,
+                l.created_at AS createdAt
          FROM wallet_ledger l
-         WHERE user_id = :userId
+         WHERE l.user_id = :userId
            ${typeSql}
-         ORDER BY id DESC
+         ORDER BY l.id DESC
          LIMIT ${limit}`,
         { userId: user.id }
       );
@@ -1195,10 +1269,7 @@ router.get(
          JOIN users u ON u.id = l.user_id
          WHERE l.created_at >= :startSql
            AND l.created_at < :endSql
-           AND (
-             (l.type = 'deposit' AND (l.ref_type IS NULL OR l.ref_type <> 'welcome_bonus'))
-             OR (l.type = 'adjust' AND l.amount > 0)
-           )
+           AND ${ADD_FUND_SQL}
            AND (:mobile = '' OR u.phone LIKE CONCAT('%', :mobile, '%'))
          ORDER BY l.id DESC
          LIMIT 400`,
@@ -1572,7 +1643,10 @@ router.patch(
 
       const updated = await withTransaction(async (conn) => {
         const [rows] = await conn.execute(
-          `SELECT id, user_id AS userId, points, status
+          `SELECT id, user_id AS userId, points, status,
+                  market_id AS marketId, market_name AS marketName,
+                  game_name AS gameName, number_value AS number,
+                  session, created_at AS createdAt
            FROM bids WHERE id = ? LIMIT 1 FOR UPDATE`,
           [id]
         );
@@ -1610,23 +1684,22 @@ router.patch(
             `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
             [balance, bid.userId]
           );
-          await conn.execute(
-            `INSERT INTO wallet_ledger
-              (user_id, type, amount, balance_after, note, ref_type)
-             VALUES (?, 'adjust', ?, ?, ?, 'bid_update')`,
-            [bid.userId, -delta, balance, `Bid update #${id}`]
-          );
         }
         await conn.execute(
           `UPDATE bids SET number_value = ?, points = ? WHERE id = ?`,
           [number, points, id]
+        );
+        await syncBidLedgerAfterUpdate(conn, id);
+        const [freshWallet] = await conn.execute(
+          `SELECT balance FROM wallets WHERE user_id = ? LIMIT 1`,
+          [bid.userId]
         );
         return {
           userId: Number(bid.userId),
           id,
           number,
           points,
-          balance,
+          balance: Number(freshWallet[0]?.balance ?? balance),
         };
       });
 

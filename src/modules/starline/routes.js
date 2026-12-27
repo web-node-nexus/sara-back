@@ -2,9 +2,10 @@ const express = require('express');
 const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
-const { todayStrIST, nowSecondsIST } = require('../../utils/istTime');
-const { declareSlot } = require('../../jobs/starlineResults');
+const { todayStrIST, nowSecondsIST, nowMinutesIST } = require('../../utils/istTime');
+const { declareSlot, isDummyStarlineResult } = require('../../jobs/starlineResults');
 const { isChartPana, panaAnk } = require('../../data/starlinePanas');
+const { parseCloseMinutes, isSlotResultDue } = require('../../utils/slotTime');
 
 function panaFromResult(result) {
   const m = String(result || '').trim().match(/^(\d{3})\s*[-–]\s*\d$/);
@@ -31,9 +32,19 @@ router.get('/slots', requireAuth, async (req, res, next) => {
     );
 
     const isToday = date === today;
+    const nowM = nowMinutesIST();
     const items = slots.map((s) => {
-      const closeM = Number(s.closeMinutes);
-      const hasResult = s.result != null && s.result !== '';
+      const closeM = parseCloseMinutes(s.closeMinutes);
+      const due = isSlotResultDue({
+        closeMinutes: closeM,
+        nowMinutes: nowM,
+        isToday,
+      });
+      const realResult =
+        s.result != null &&
+        s.result !== '' &&
+        !isDummyStarlineResult(s.result);
+      const hasResult = due && realResult;
       let status = 'running';
       if (hasResult) status = 'result';
       else if (!isToday || nowSec >= closeM * 60) status = 'closed';
@@ -43,10 +54,10 @@ router.get('/slots', requireAuth, async (req, res, next) => {
         timeLabel: s.timeLabel,
         closeMinutes: closeM,
         status,
-        result: s.result || null,
-        openDigit: s.openDigit != null ? Number(s.openDigit) : null,
-        openPana: panaFromResult(s.result),
-        declaredAt: s.declaredAt || null,
+        result: hasResult ? s.result : null,
+        openDigit: hasResult && s.openDigit != null ? Number(s.openDigit) : null,
+        openPana: hasResult ? panaFromResult(s.result) : null,
+        declaredAt: hasResult ? s.declaredAt || null : null,
       };
     });
 
@@ -80,7 +91,8 @@ router.get('/chart', requireAuth, async (req, res, next) => {
   try {
     const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 90);
     const slots = await query(
-      `SELECT id, name, time_label AS timeLabel, sort_order AS sortOrder
+      `SELECT id, name, time_label AS timeLabel, close_minutes AS closeMinutes,
+              sort_order AS sortOrder
        FROM starline_slots
        WHERE is_active = 1
        ORDER BY sort_order ASC`
@@ -95,8 +107,19 @@ router.get('/chart', requireAuth, async (req, res, next) => {
        ORDER BY r.result_date DESC, r.slot_id ASC`,
       { days }
     );
+    const today = todayStrIST();
+    const nowM = nowMinutesIST();
+    const closeById = Object.fromEntries(
+      slots.map((s) => [s.id, parseCloseMinutes(s.closeMinutes)])
+    );
     const byDate = {};
     for (const r of rows) {
+      const due = isSlotResultDue({
+        closeMinutes: closeById[r.slotId],
+        nowMinutes: nowM,
+        isToday: r.resultDate === today,
+      });
+      if (!due || isDummyStarlineResult(r.result)) continue;
       if (!byDate[r.resultDate]) byDate[r.resultDate] = {};
       byDate[r.resultDate][r.slotId] = {
         result: r.result || null,
@@ -104,7 +127,6 @@ router.get('/chart', requireAuth, async (req, res, next) => {
         openPana: panaFromResult(r.result),
       };
     }
-    const today = todayStrIST();
     if (!byDate[today]) byDate[today] = {};
     const dates = Object.keys(byDate).sort((a, b) => (a < b ? 1 : -1));
     res.json({

@@ -40,7 +40,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
   try {
     const q = String(req.query.q || '').trim();
     const status = String(req.query.status || 'all').trim();
-    const withdrawFilter = String(req.query.withdraw || 'all').trim();
+    const withdrawFilter = String(req.query.withdraw || 'has').trim();
     const sort = String(req.query.sort || 'newest').trim();
     const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
 
@@ -59,11 +59,10 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
         : '';
 
     let withdrawSql = '';
-    if (withdrawFilter === 'has') {
-      withdrawSql = 'AND COALESCE(wd.totalWithdraw, 0) > 0';
-    }
     if (withdrawFilter === 'none') {
       withdrawSql = 'AND COALESCE(wd.totalWithdraw, 0) = 0';
+    } else if (withdrawFilter !== 'all') {
+      withdrawSql = 'AND COALESCE(wd.totalWithdraw, 0) > 0';
     }
 
     const rows = await query(
@@ -103,6 +102,12 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       { q, status: STATUS_SET.has(status) ? status : 'not_called' }
     );
 
+    const statsWithdrawSql =
+      withdrawFilter === 'none'
+        ? 'AND COALESCE(wd.totalWithdraw, 0) = 0'
+        : withdrawFilter === 'all'
+          ? ''
+          : 'AND COALESCE(wd.totalWithdraw, 0) > 0';
     const [stats] = await query(
       `SELECT
          COUNT(*) AS total,
@@ -110,8 +115,15 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
          SUM(CASE WHEN COALESCE(wcs.status, 'not_called') = 'converted' THEN 1 ELSE 0 END) AS converted,
          SUM(CASE WHEN COALESCE(wcs.status, 'not_called') = 'interested' THEN 1 ELSE 0 END) AS interested
        FROM users u
+       LEFT JOIN (
+         SELECT user_id, SUM(amount) AS totalWithdraw
+         FROM wallet_ledger
+         WHERE type = 'withdraw'
+         GROUP BY user_id
+       ) wd ON wd.user_id = u.id
        LEFT JOIN withdraw_call_status wcs ON wcs.user_id = u.id
-       WHERE u.role = 'player'`
+       WHERE u.role = 'player'
+         ${statsWithdrawSql}`
     );
 
     const items = rows.map((r, i) => ({

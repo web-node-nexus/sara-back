@@ -5,6 +5,7 @@ const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { notifyAdminActivity, sendAdminActivityPush } = require('../../services/pushNotifications');
+const { toIso } = require('../../utils/toIso');
 
 const router = express.Router();
 
@@ -122,8 +123,8 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       loginId: r.loginId,
       status: r.status,
       points: formatMoney(r.points),
-      createdAt: r.createdAt,
-      lastActiveAt: r.lastActiveAt || r.createdAt,
+      createdAt: toIso(r.createdAt),
+      lastActiveAt: toIso(r.lastActiveAt || r.createdAt),
       inactiveLabel: inactiveLabel(r.lastActiveAt || r.createdAt),
     }));
 

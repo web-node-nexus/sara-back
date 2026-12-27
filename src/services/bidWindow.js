@@ -8,11 +8,18 @@
  */
 
 const { query } = require('../config/db');
-const { MARKET_RESET_MINUTES } = require('../utils/istDate');
+const { marketGameDateForMarket } = require('../utils/istDate');
 const { nowSecondsIST } = require('../utils/istTime');
+const { parseMatkaResult } = require('../utils/matkaResult');
+const { ensureDeclareColumns } = require('./marketDaily');
 
 const OPEN_ONLY_GAMES = new Set([
   'jodi',
+  'jodi-bulk',
+  'jodi-family',
+  'red-jodi',
+  'cycle-jodi',
+  'digit-based-jodi',
   'full-sangam',
   'half-sangam-a',
   'half-sangam-b',
@@ -55,17 +62,14 @@ function sqlTimeToSeconds(value) {
 }
 
 function marketPhase({ openSec, closeSec, nowSec }) {
-  const resetSec = MARKET_RESET_MINUTES * 60;
   const overnight = closeSec <= openSec;
 
   if (!overnight) {
-    if (nowSec < resetSec) return 'after-close';
     if (nowSec < openSec) return 'pre-open';
     if (nowSec < closeSec) return 'between';
     return 'after-close';
   }
 
-  if (nowSec < resetSec && nowSec >= closeSec) return 'after-close';
   if (nowSec >= closeSec && nowSec < openSec) return 'pre-open';
   return 'between';
 }
@@ -111,23 +115,15 @@ function evaluateMainMarketWindow({
       ok: false,
       code: 'OPEN_ONLY_CLOSED',
       message:
-        'Jodi and Sangam bids close at market open time and cannot be placed after that',
+        'Jodi games and Sangam bids close at market open time and cannot be placed after that',
       phase,
     };
   }
 
   for (const bid of bids || []) {
-    if (openOnly) {
-      if (bid.session && bid.session !== 'open') {
-        return {
-          ok: false,
-          code: 'OPEN_ONLY_GAME',
-          message: 'This game can be played in Open session only',
-          phase,
-        };
-      }
-      continue;
-    }
+    // Jodi / sangam close with the open session. A Close tag from an older
+    // app is ignored; the game itself is already blocked after open time.
+    if (openOnly) continue;
 
     const session = bid.session === 'close' ? 'close' : 'open';
     if (!sessionAllowed(phase, session)) {
@@ -228,8 +224,61 @@ async function assertBidWindow({ marketId, gameId, bids }) {
     throw bidError(400, verdict.code, verdict.message);
   }
 
+  await assertSessionResultOpen({
+    marketId: id,
+    openTime: rows[0].openTime,
+    closeTime: rows[0].closeTime,
+    gameId,
+    bids,
+  });
+
   if (isOpenOnlyGame(id, gameId)) {
     for (const b of bids) b.session = undefined;
+  }
+}
+
+async function assertSessionResultOpen({
+  marketId,
+  openTime,
+  closeTime,
+  gameId,
+  bids,
+}) {
+  await ensureDeclareColumns();
+  const date = marketGameDateForMarket(openTime, closeTime);
+  const daily = await query(
+    `SELECT result FROM market_daily
+     WHERE market_id = :id AND result_date = :date
+     LIMIT 1`,
+    { id: marketId, date }
+  );
+  const parsed = parseMatkaResult(daily[0]?.result || '');
+  if (!parsed.hasOpen && !parsed.hasClose) return;
+
+  if (isOpenOnlyGame(marketId, gameId) && parsed.hasOpen) {
+    throw bidError(
+      400,
+      'RESULT_DECLARED',
+      'Open result already declared. Winning will not be added on new bids.'
+    );
+  }
+
+  for (const bid of bids || []) {
+    const session = bid.session === 'close' ? 'close' : 'open';
+    if (session === 'open' && parsed.hasOpen) {
+      throw bidError(
+        400,
+        'RESULT_DECLARED',
+        'Open result already declared. Winning will not be added on new bids.'
+      );
+    }
+    if (session === 'close' && parsed.hasClose) {
+      throw bidError(
+        400,
+        'RESULT_DECLARED',
+        'Close result already declared. Winning will not be added on new bids.'
+      );
+    }
   }
 }
 

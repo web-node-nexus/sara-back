@@ -10,6 +10,10 @@
 const { config } = require('../config/env');
 const { query } = require('../config/db');
 const { isKindEnabled } = require('./notificationSettings');
+const {
+  userNotificationsEnabled,
+  ensureNotificationsEnabledColumn,
+} = require('./userNotificationPrefs');
 
 let firebaseAdmin = null;
 let initAttempted = false;
@@ -55,6 +59,56 @@ function brandImageUrl() {
   return `${base}/brand/sara555-logo.png`;
 }
 
+/** Android cannot raise an existing channel's importance, so heads-up uses new IDs. */
+function headsUpChannel(channelId) {
+  const map = {
+    chat: 'chat_max',
+    calls: 'calls_max',
+    account: 'account_max',
+    results: 'results_max',
+    chat_max: 'chat_max',
+    calls_max: 'calls_max',
+    account_max: 'account_max',
+    results_max: 'results_max',
+  };
+  return map[channelId] || 'account_max';
+}
+
+function highPriorityAndroid(channelId, extra = {}) {
+  return {
+    priority: 'high',
+    ttl: 60 * 60 * 1000,
+    notification: {
+      channelId: headsUpChannel(channelId),
+      sound: 'default',
+      priority: 'max',
+      visibility: 'public',
+      defaultSound: true,
+      defaultVibrateTimings: true,
+      notificationCount: 1,
+      ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
+      ...extra,
+    },
+  };
+}
+
+function highPriorityApns(extraAps = {}) {
+  return {
+    headers: {
+      'apns-priority': '10',
+      'apns-push-type': 'alert',
+    },
+    payload: {
+      aps: {
+        sound: 'default',
+        badge: 1,
+        interruptionLevel: 'time-sensitive',
+        ...extraAps,
+      },
+    },
+  };
+}
+
 async function getActiveTokensForUser(userId) {
   const rows = await query(
     `SELECT token FROM device_tokens
@@ -98,6 +152,9 @@ async function sendToUser({
   if (!(await isKindEnabled(kind))) {
     return { sent: 0, skipped: 'disabled' };
   }
+  if (kind !== 'call' && !(await userNotificationsEnabled(recipientUserId))) {
+    return { sent: 0, skipped: 'user_disabled' };
+  }
   const admin = getFirebaseAdmin();
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
 
@@ -119,21 +176,10 @@ async function sendToUser({
     },
     data: stringData,
     android: {
-      priority: androidPriority,
-      notification: {
-        channelId,
-        sound: 'default',
-        ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
-      },
+      ...highPriorityAndroid(channelId),
+      priority: androidPriority === 'normal' ? 'high' : androidPriority || 'high',
     },
-    apns: {
-      payload: {
-        aps: {
-          sound: 'default',
-          badge: 1,
-        },
-      },
-    },
+    apns: highPriorityApns(),
   };
 
   try {
@@ -205,34 +251,8 @@ async function sendCallPush({
       callerId: String(callerId || ''),
       callerName: String(callerName || 'Caller'),
     },
-    android: {
-      priority: 'high',
-      ttl: 60,
-      notification: {
-        channelId: 'calls',
-        sound: 'default',
-        priority: 'max',
-        visibility: 'public',
-        defaultSound: true,
-        defaultVibrateTimings: true,
-        notificationCount: 1,
-        sticky: true,
-      },
-    },
-    apns: {
-      headers: {
-        'apns-priority': '10',
-        'apns-push-type': 'alert',
-      },
-      payload: {
-        aps: {
-          sound: 'default',
-          badge: 1,
-          contentAvailable: true,
-          interruptionLevel: 'time-sensitive',
-        },
-      },
-    },
+    android: { ...highPriorityAndroid('calls', { sticky: true }), ttl: 60 * 1000 },
+    apns: highPriorityApns({ contentAvailable: true }),
   };
 
   try {
@@ -317,22 +337,8 @@ async function sendToTokenList({
           ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
         },
         data: stringData,
-        android: {
-          priority: 'high',
-          notification: {
-            channelId,
-            sound: 'default',
-            ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
-          },
-        },
-        apns: {
-          payload: {
-            aps: {
-              sound: 'default',
-              badge: 1,
-            },
-          },
-        },
+        android: highPriorityAndroid(channelId),
+        apns: highPriorityApns(),
       });
       await deactivateInvalidTokens(chunk, result.responses);
       sent += result.successCount;
@@ -358,6 +364,21 @@ function detectResultKind({ kind, marketId, marketName }) {
   return 'market';
 }
 
+const recentResultPushes = new Map();
+
+function resultPushKey({ kind, marketId, marketName, result, resultDate }) {
+  const normalized = String(result || '')
+    .replace(/\s+/g, '')
+    .replace(/–/g, '-')
+    .toLowerCase();
+  return [
+    kind || '',
+    marketId || marketName || '',
+    resultDate || '',
+    normalized,
+  ].join('|');
+}
+
 async function notifyResultToAllPlayers({
   kind,
   marketId,
@@ -373,13 +394,27 @@ async function notifyResultToAllPlayers({
   const resultText = String(result || '').trim();
   if (!resultText) return { sent: 0, skipped: 'no_result' };
 
+  const dedupeKey = resultPushKey({
+    kind: resolvedKind,
+    marketId,
+    marketName: name,
+    result: resultText,
+    resultDate,
+  });
+  const lastSent = recentResultPushes.get(dedupeKey) || 0;
+  if (Date.now() - lastSent < 12 * 60 * 60 * 1000) {
+    return { sent: 0, skipped: 'duplicate' };
+  }
+
+  await ensureNotificationsEnabledColumn();
   const rows = await query(
     `SELECT DISTINCT dt.token
      FROM device_tokens dt
      INNER JOIN users u ON u.id = dt.user_id
      WHERE dt.is_active = 1
        AND u.role = 'player'
-       AND u.status = 'active'`
+       AND u.status = 'active'
+       AND COALESCE(u.notifications_enabled, 1) = 1`
   );
   const tokens = rows.map((r) => r.token).filter(Boolean);
   if (!tokens.length) return { sent: 0, skipped: 'no_tokens' };
@@ -390,6 +425,8 @@ async function notifyResultToAllPlayers({
       : resolvedKind === 'jackpot'
         ? 'Jackpot'
         : 'Market';
+
+  recentResultPushes.set(dedupeKey, Date.now());
 
   const out = await sendToTokenList({
     tokens,
@@ -409,16 +446,6 @@ async function notifyResultToAllPlayers({
   console.log(
     `[fcm] ${kindLabel} result ${name}=${resultText} → ${out.sent}/${tokens.length} devices`
   );
-
-  try {
-    const { fanoutResultInboxAsync } = require('./notificationService');
-    fanoutResultInboxAsync({
-      title: `${kindLabel} Result`,
-      message: `${name}: ${resultText}`,
-    });
-  } catch (inboxErr) {
-    console.error('[fcm] result inbox:', inboxErr.message);
-  }
 
   return out;
 }

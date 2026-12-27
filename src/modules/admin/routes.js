@@ -5,6 +5,12 @@ const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { notifySystemEventAsync } = require('../../services/notificationService');
+const {
+  getSupportBlock,
+  blockSupportUser,
+  unblockSupportUser,
+  blockedUserIdSet,
+} = require('../../services/supportBlocks');
 const { createPayout } = require('../payments/imb');
 const { config } = require('../../config/env');
 
@@ -75,6 +81,7 @@ router.post(
       if (err.code === 'ER_DUP_ENTRY') {
         err.status = 409;
         err.code = 'LOGIN_TAKEN';
+        err.message = 'Login ID already exists';
       }
       next(err);
     }
@@ -159,7 +166,14 @@ router.get(
          LIMIT ${limit}`,
         { providerId, isAdmin: isAdmin ? 1 : 0 }
       );
-      res.json({ ok: true, items: rows });
+      const blocked = await blockedUserIdSet(rows.map((r) => r.id));
+      res.json({
+        ok: true,
+        items: rows.map((r) => ({
+          ...r,
+          supportBlocked: blocked.has(Number(r.id)),
+        })),
+      });
     } catch (err) {
       next(err);
     }
@@ -212,9 +226,14 @@ router.get(
       const depositTotal = txns
         .filter((t) => t.type === 'deposit')
         .reduce((s, t) => s + Number(t.amount || 0), 0);
+      const block = await getSupportBlock(id);
       res.json({
         ok: true,
-        user,
+        user: {
+          ...user,
+          supportBlocked: !!block,
+          blockedByName: block?.blockedByName || null,
+        },
         bids,
         txns,
         stats: {
@@ -540,6 +559,54 @@ router.post(
         err.code = 'IMB_PAYOUT_FAILED';
         throw err;
       }
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/users/:id/support-block',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      const users = await query(
+        `SELECT id FROM users WHERE id = :id AND role = 'player' LIMIT 1`,
+        { id }
+      );
+      if (!users[0]) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      const reason = String(req.body?.reason || '').trim();
+      const block = await blockSupportUser({
+        userId: id,
+        blockedBy: req.user.id,
+        reason,
+      });
+      await query(
+        `UPDATE call_invites
+         SET status = 'rejected'
+         WHERE caller_id = :id AND status = 'ringing'`,
+        { id }
+      ).catch(() => null);
+      res.json({ ok: true, supportBlocked: true, block });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/users/:id/support-unblock',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      await unblockSupportUser(id);
+      res.json({ ok: true, supportBlocked: false });
     } catch (err) {
       next(err);
     }

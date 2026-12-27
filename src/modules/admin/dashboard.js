@@ -98,9 +98,20 @@ async function moneyBreakdown(start, end) {
          COALESCE(SUM(CASE WHEN l.type = 'deposit' AND l.ref_type = 'payment_order' THEN l.amount ELSE 0 END), 0) AS gateway,
          COALESCE(SUM(CASE WHEN l.type = 'deposit' AND l.ref_type = 'welcome_bonus' THEN l.amount ELSE 0 END), 0) AS welcome,
          COALESCE(SUM(CASE WHEN l.type = 'deposit' AND (l.ref_type IS NULL OR l.ref_type NOT IN ('welcome_bonus')) THEN l.amount ELSE 0 END), 0) AS deposits,
-         COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount > 0 THEN l.amount ELSE 0 END), 0) AS manualCredit,
+         COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount > 0 AND (
+           l.ref_type = 'admin_adjust'
+           OR (
+             (l.ref_type IS NULL OR l.ref_type = '')
+             AND LOWER(COALESCE(l.note, '')) LIKE '%admin%'
+             AND LOWER(COALESCE(l.note, '')) NOT LIKE '%refund%'
+             AND LOWER(COALESCE(l.note, '')) NOT LIKE '%withdraw%'
+             AND LOWER(COALESCE(l.note, '')) NOT LIKE '%cancel%'
+             AND LOWER(COALESCE(l.note, '')) NOT LIKE '%reverse%'
+           )
+         ) THEN l.amount ELSE 0 END), 0) AS manualCredit,
          COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount < 0 THEN ABS(l.amount) ELSE 0 END), 0) AS manualDebit,
-         COALESCE(SUM(CASE WHEN l.type = 'withdraw' THEN l.amount ELSE 0 END), 0) AS ledgerWithdraw
+         COALESCE(SUM(CASE WHEN l.type = 'withdraw' THEN l.amount ELSE 0 END), 0) AS ledgerWithdraw,
+         COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.ref_type = 'withdraw_request' AND l.amount > 0 THEN l.amount ELSE 0 END), 0) AS withdrawRefund
        FROM wallet_ledger l
        WHERE 1=1 ${dateSql}`,
       params
@@ -125,7 +136,15 @@ async function moneyBreakdown(start, end) {
   const approved = money(w.approved);
   const rejected = money(w.rejected);
   const manualDebit = money(l.manualDebit);
+  const withdrawRefund = money(l.withdrawRefund);
   const withdrawTotal = money(approved + rejected + pending + manualDebit);
+  // Cash PnL: money actually added vs money paid out or still held.
+  // Rejected requests are refunded, so they do not reduce profit.
+  const pnlDeposits = addTotal;
+  const pnlWithdrawals = money(
+    Math.max(approved + pending + manualDebit, Number(l.ledgerWithdraw || 0) - withdrawRefund)
+  );
+  const welcome = money(l.welcome);
 
   return {
     addMoney: {
@@ -151,11 +170,11 @@ async function moneyBreakdown(start, end) {
       total: withdrawTotal,
     },
     rejectMoney: { withdrawRequest: rejected },
-    bonus: { welcome: money(l.welcome) },
+    bonus: { welcome },
     pnl: {
-      deposits: money(l.deposits),
-      withdrawals: money(l.ledgerWithdraw),
-      profit: money(Number(l.deposits || 0) - Number(l.ledgerWithdraw || 0)),
+      deposits: pnlDeposits,
+      withdrawals: pnlWithdrawals,
+      profit: money(pnlDeposits - pnlWithdrawals - welcome),
     },
   };
 }

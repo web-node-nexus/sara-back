@@ -8,6 +8,8 @@ const { startStarlineJob } = require('./jobs/starlineResults');
 const { startJackpotJob } = require('./jobs/jackpotResults');
 const { startDepositReconcileJob } = require('./jobs/reconcileDeposits');
 const { settleDeclaredPendingBids } = require('./services/settleMarketBids');
+const { startTurnServer } = require('./services/turnServer');
+const { prefetchIceServers } = require('./services/iceServers');
 
 const app = createApp();
 app.listen(config.port, () => {
@@ -19,6 +21,8 @@ app.listen(config.port, () => {
   startStarlineJob();
   startJackpotJob();
   startDepositReconcileJob();
+  startTurnServer();
+  prefetchIceServers();
   settleDeclaredPendingBids().catch((err) =>
     console.error('[settle] Startup catch-up failed:', err.message)
   );

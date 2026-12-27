@@ -3,7 +3,11 @@ const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
-const { declareMarketResult, reverseMarketResult } = require('../../services/declareResult');
+const {
+  declareMarketResult,
+  previewMarketResult,
+  reverseMarketResult,
+} = require('../../services/declareResult');
 
 const router = express.Router();
 
@@ -20,16 +24,24 @@ function slugify(name) {
 
 /** "09:40 AM" | "09:40:00" → HH:MM:SS */
 function parseToSqlTime(input) {
-  const raw = String(input || '').trim();
-  const m12 = raw.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  const raw = String(input || '')
+    .trim()
+    .replace(/\s+/g, ' ');
+  const m12 = raw.match(/^(\d{1,2})[:.](\d{2})\s*(AM|PM)$/i);
   if (m12) {
-    let h = Number(m12[1]) % 12;
+    const hour12 = Number(m12[1]);
+    const minute = Number(m12[2]);
+    if (hour12 < 1 || hour12 > 12 || minute < 0 || minute > 59) return null;
+    let h = hour12 % 12;
     if (/pm/i.test(m12[3])) h += 12;
     return `${String(h).padStart(2, '0')}:${m12[2]}:00`;
   }
-  const m24 = raw.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  const m24 = raw.match(/^(\d{1,2})[:.](\d{2})(?::(\d{2}))?$/);
   if (m24) {
-    return `${String(Number(m24[1]) % 24).padStart(2, '0')}:${m24[2]}:${m24[3] || '00'}`;
+    const hour = Number(m24[1]);
+    const minute = Number(m24[2]);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+    return `${String(hour).padStart(2, '0')}:${m24[2]}:${m24[3] || '00'}`;
   }
   return null;
 }
@@ -377,6 +389,46 @@ router.delete(
 );
 
 /** Admin declare market / jackpot result → push all users */
+router.post(
+  '/:id/preview-result',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const id = String(req.params.id);
+      const body = z
+        .object({
+          result: z.string().min(1).max(64),
+          session: z.enum(['open', 'close', 'full']).optional(),
+          date: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/)
+            .optional(),
+        })
+        .parse(req.body);
+
+      const rows = await query(
+        `SELECT id, name FROM markets WHERE id = :id LIMIT 1`,
+        { id }
+      );
+      if (!rows[0]) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+
+      const out = await previewMarketResult({
+        marketId: rows[0].id,
+        marketName: rows[0].name,
+        result: body.result,
+        session: body.session || 'open',
+        resultDate: body.date,
+      });
+      res.json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 router.post(
   '/:id/declare-result',
   requireAuth,

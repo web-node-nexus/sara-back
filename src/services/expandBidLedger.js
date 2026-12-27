@@ -129,6 +129,8 @@ async function expandBidLedgerRows(userId, rows) {
           numbers: [b.number],
           line: lineFromMarketId(b.marketId),
         }),
+        refType: 'bids',
+        refId: String(b.id),
         createdAt: b.createdAt || row.createdAt,
       };
       after = Math.round((after + points) * 100) / 100;

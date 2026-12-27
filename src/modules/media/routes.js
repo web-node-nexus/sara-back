@@ -27,7 +27,22 @@ const upload = multer({
 function kindFromMime(mime = '') {
   if (mime.startsWith('image/')) return 'image';
   if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('video/')) return 'video';
   return 'file';
+}
+
+let videoKindReady = false;
+async function ensureVideoKind() {
+  if (videoKindReady) return;
+  try {
+    await query(
+      `ALTER TABLE media_files
+         MODIFY kind ENUM('image','file','audio','video') NOT NULL`
+    );
+  } catch (err) {
+    console.error('[media] video kind:', err.message);
+  }
+  videoKindReady = true;
 }
 
 router.post('/', requireAuth, upload.single('file'), async (req, res, next) => {
@@ -35,20 +50,26 @@ router.post('/', requireAuth, upload.single('file'), async (req, res, next) => {
     if (!req.file) {
       return res.status(400).json({ ok: false, error: 'NO_FILE' });
     }
+    await ensureVideoKind();
     const kind =
-      req.body.kind && ['image', 'file', 'audio'].includes(req.body.kind)
+      req.body.kind && ['image', 'file', 'audio', 'video'].includes(req.body.kind)
         ? req.body.kind
         : kindFromMime(req.file.mimetype);
-    const host = req.get('host') || '127.0.0.1:4000';
+    const host = req.get('x-forwarded-host') || req.get('host') || '127.0.0.1:4000';
     // Prefer request host so phones on LAN get reachable URLs (not 127.0.0.1)
     const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http')
       .toString()
       .split(',')[0]
       .trim();
-    const publicUrl =
+    const forwardedPrefix = String(req.headers['x-forwarded-prefix'] || '')
+      .split(',')[0]
+      .trim()
+      .replace(/\/$/, '');
+    const publicBase =
       config.publicBaseUrl && !/127\.0\.0\.1|localhost/i.test(config.publicBaseUrl)
-        ? `${config.publicBaseUrl.replace(/\/$/, '')}/uploads/media/${req.file.filename}`
-        : `${proto}://${host}/uploads/media/${req.file.filename}`;
+        ? config.publicBaseUrl.replace(/\/$/, '')
+        : `${proto}://${host}${forwardedPrefix}`;
+    const publicUrl = `${publicBase}/uploads/media/${req.file.filename}`;
     const result = await query(
       `INSERT INTO media_files
         (user_id, kind, original_name, mime, size_bytes, storage_path, public_url)

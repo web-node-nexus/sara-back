@@ -3,8 +3,34 @@ const { z } = require('zod');
 const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const { sendChatPush } = require('../../services/pushNotifications');
+const {
+  isUserSupportBlocked,
+  getSupportBlock,
+} = require('../../services/supportBlocks');
+const { getAppSettings, supportPublicConfig } = require('../../services/appSettings');
 
 const router = express.Router();
+
+function clipPreview(value) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (text.length <= 240) return text;
+  return `${text.slice(0, 239)}…`;
+}
+
+async function rejectIfPlayerSupportOff(req, res, next) {
+  try {
+    if (req.user?.role !== 'player') return next();
+    const settings = await getAppSettings();
+    if (supportPublicConfig(settings).supportChat) return next();
+    return res.status(403).json({
+      ok: false,
+      error: 'SUPPORT_CHAT_OFF',
+      message: 'Support chat is currently unavailable',
+    });
+  } catch (err) {
+    next(err);
+  }
+}
 
 async function getAllProviderIds() {
   const rows = await query(
@@ -29,7 +55,7 @@ async function notifyProviders(providerIds, payload) {
  * Player: open / resume their single support thread (no assigned provider needed).
  * Provider: open thread with a specific user.
  */
-router.post('/threads', requireAuth, async (req, res, next) => {
+router.post('/threads', requireAuth, rejectIfPlayerSupportOff, async (req, res, next) => {
   try {
     const body = z
       .object({
@@ -95,7 +121,7 @@ router.post('/threads', requireAuth, async (req, res, next) => {
   }
 });
 
-router.post('/threads/:threadId/read', requireAuth, async (req, res, next) => {
+router.post('/threads/:threadId/read', requireAuth, rejectIfPlayerSupportOff, async (req, res, next) => {
   try {
     const threadId = Number(req.params.threadId);
 
@@ -138,6 +164,7 @@ router.post('/threads/:threadId/read', requireAuth, async (req, res, next) => {
 router.get(
   '/threads',
   requireAuth,
+  rejectIfPlayerSupportOff,
   requireRole('provider', 'admin', 'player'),
   async (req, res, next) => {
     try {
@@ -217,7 +244,7 @@ router.get(
   }
 );
 
-router.get('/threads/:threadId/messages', requireAuth, async (req, res, next) => {
+router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff, async (req, res, next) => {
   try {
     const threadId = Number(req.params.threadId);
     const limit = Math.min(Number(req.query.limit) || 50, 100);
@@ -282,6 +309,7 @@ router.get('/threads/:threadId/messages', requireAuth, async (req, res, next) =>
         providerId: thread.provider_id,
         claimedProviderId: thread.claimed_provider_id,
         claimedProviderName: thread.claimedProviderName || null,
+        supportBlocked: await isUserSupportBlocked(thread.user_id),
         claimStatus:
           !thread.claimed_provider_id
             ? 'open'
@@ -295,7 +323,7 @@ router.get('/threads/:threadId/messages', requireAuth, async (req, res, next) =>
   }
 });
 
-router.post('/threads/:threadId/messages', requireAuth, async (req, res, next) => {
+router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff, async (req, res, next) => {
   try {
     const threadId = Number(req.params.threadId);
     const body = z
@@ -333,6 +361,14 @@ router.post('/threads/:threadId/messages', requireAuth, async (req, res, next) =
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
 
+    if (req.user.role === 'player' && (await isUserSupportBlocked(req.user.id))) {
+      return res.status(403).json({
+        ok: false,
+        error: 'SUPPORT_BLOCKED',
+        message: 'Support ne aapko block kar diya hai. Call ya message nahi bhej sakte.',
+      });
+    }
+
     const senderRole = req.user.role === 'player' ? 'user' : 'provider';
 
     const text =
@@ -346,12 +382,13 @@ router.post('/threads/:threadId/messages', requireAuth, async (req, res, next) =
       return res.status(400).json({ ok: false, error: 'EMPTY_MESSAGE' });
     }
 
-    const preview =
+    const preview = clipPreview(
       body.attachment?.kind === 'audio'
         ? '🎤 Voice note'
         : body.attachment
           ? `📎 ${body.attachment.name}`
-          : text;
+          : text
+    );
 
     // First provider reply claims the thread
     const shouldClaim =

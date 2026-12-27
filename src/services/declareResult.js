@@ -4,7 +4,11 @@
  */
 const { query, withTransaction } = require('../config/db');
 const cache = require('../config/redis');
-const { upsertMarketDaily, isDeclaredResult } = require('./marketDaily');
+const {
+  upsertMarketDaily,
+  isDeclaredResult,
+  ensureDeclareColumns,
+} = require('./marketDaily');
 const {
   notifyResultToAllPlayersAsync,
   detectResultKind,
@@ -12,7 +16,8 @@ const {
 const {
   istDateString,
   marketGameDateString,
-  marketGameDayBounds,
+  marketGameDateForMarket,
+  marketBidBounds,
   isSlotMarketId,
   toMysqlDatetime,
 } = require('../utils/istDate');
@@ -21,7 +26,7 @@ const {
   parseMatkaResult,
   formatOpenResult,
 } = require('../utils/matkaResult');
-const { settleMarketBids } = require('./settleMarketBids');
+const { settleMarketBids, summarizeMarketBids } = require('./settleMarketBids');
 
 /**
  * @returns {{ ok: boolean, notified: boolean, result: string|null, kind: string }}
@@ -43,20 +48,6 @@ async function declareMarketResult({
     err.status = 400;
     err.code = 'INVALID_RESULT';
     throw err;
-  }
-
-  const date =
-    resultDate ||
-    (isSlotMarketId(marketId) ? istDateString() : marketGameDateString());
-  let resultVal = incoming;
-  if (session === 'open' || session === 'close') {
-    const daily = await query(
-      `SELECT result FROM market_daily
-       WHERE market_id = :id AND result_date = :date
-       LIMIT 1`,
-      { id: marketId, date }
-    );
-    resultVal = mergeOpenClose(daily[0]?.result || '', session, incoming);
   }
 
   let name = marketName;
@@ -82,10 +73,26 @@ async function declareMarketResult({
     }
   }
 
+  const date =
+    resultDate ||
+    (isSlotMarketId(marketId)
+      ? istDateString()
+      : marketGameDateForMarket(open, close));
+  let resultVal = incoming;
+  if (session === 'open' || session === 'close') {
+    const daily = await query(
+      `SELECT result FROM market_daily
+       WHERE market_id = :id AND result_date = :date
+       LIMIT 1`,
+      { id: marketId, date }
+    );
+    resultVal = mergeOpenClose(daily[0]?.result || '', session, incoming);
+  }
+
   const kind = detectResultKind({ marketId, marketName: name });
   const todayIst = isSlotMarketId(marketId)
     ? istDateString()
-    : marketGameDateString();
+    : marketGameDateForMarket(open, close);
 
   const dailyOut = await upsertMarketDaily({
     marketId,
@@ -120,6 +127,26 @@ async function declareMarketResult({
     });
   }
 
+  const sessionKey = session === 'open' || session === 'close' ? session : 'full';
+  let stats = {
+    bidCount: 0,
+    bidAmount: 0,
+    winnerCount: 0,
+    winAmount: 0,
+    profit: 0,
+  };
+  try {
+    stats = await summarizeMarketBids({
+      marketId,
+      result: dailyOut?.result || resultVal,
+      resultDate: dailyOut?.resultDate || date,
+      session: sessionKey,
+      statuses: ['pending', 'won', 'lost'],
+    });
+  } catch (err) {
+    console.error('[declareResult] stats failed', err);
+  }
+
   let settle = null;
   try {
     settle = await settleMarketBids({
@@ -145,17 +172,173 @@ async function declareMarketResult({
     sangamSettle: settle,
     session,
     parsed: parseMatkaResult(dailyOut?.result || resultVal),
+    stats,
   };
 }
 
-async function reverseMarketResult({ marketId, session, resultDate }) {
+async function previewMarketResult({
+  marketId,
+  marketName,
+  result,
+  session = 'open',
+  resultDate,
+}) {
+  const incoming = String(result || '').trim();
+  if (!incoming || !isDeclaredResult(incoming)) {
+    const err = new Error('Enter a valid declared result (must include digits)');
+    err.status = 400;
+    err.code = 'INVALID_RESULT';
+    throw err;
+  }
+
+  const marketRows = await query(
+    `SELECT name, open_time AS openTime, close_time AS closeTime
+     FROM markets WHERE id = :id LIMIT 1`,
+    { id: marketId }
+  );
   const date =
     resultDate ||
-    (isSlotMarketId(marketId) ? istDateString() : marketGameDateString());
-  const sess = session === 'open' ? 'open' : 'close';
+    (isSlotMarketId(marketId)
+      ? istDateString()
+      : marketGameDateForMarket(
+          marketRows[0]?.openTime,
+          marketRows[0]?.closeTime
+        ));
+  const daily = await query(
+    `SELECT result FROM market_daily
+     WHERE market_id = :id AND result_date = :date
+     LIMIT 1`,
+    { id: marketId, date }
+  );
+  const resultVal =
+    session === 'open' || session === 'close'
+      ? mergeOpenClose(daily[0]?.result || '', session, incoming)
+      : incoming;
 
+  const sessionKey = session === 'open' || session === 'close' ? session : 'full';
+  const stats = await summarizeMarketBids({
+    marketId,
+    result: resultVal,
+    resultDate: date,
+    session: sessionKey,
+    statuses: ['pending', 'won', 'lost'],
+  });
+  const winners = await listPreviewWinners({
+    marketId,
+    result: resultVal,
+    resultDate: date,
+    session: sessionKey,
+    openTime: marketRows[0]?.openTime,
+    closeTime: marketRows[0]?.closeTime,
+  });
+
+  return {
+    ok: true,
+    marketId,
+    marketName: marketName || marketRows[0]?.name || marketId,
+    date,
+    session,
+    result: resultVal,
+    displayResult:
+      session === 'close'
+        ? parseMatkaResult(resultVal).closeText || incoming
+        : parseMatkaResult(resultVal).openText || incoming,
+    stats,
+    winners,
+    dummy: true,
+  };
+}
+
+async function listPreviewWinners({
+  marketId,
+  result,
+  resultDate,
+  session,
+  openTime,
+  closeTime,
+}) {
+  const { isWinningBid } = require('./settleMarketBids');
+  const { payoutFor } = require('./gameRates');
+  const bounds = isSlotMarketId(marketId)
+    ? require('../utils/istDate').istDayBounds(resultDate)
+    : marketBidBounds(resultDate, openTime, closeTime);
+  const bids = await query(
+    `SELECT b.id, b.user_id AS userId, u.name, u.phone,
+            b.game_id AS gameId, b.game_name AS gameName,
+            b.number_value AS number, b.points, b.session, b.status
+     FROM bids b
+     JOIN users u ON u.id = b.user_id
+     WHERE b.market_id = :marketId
+       AND b.status IN ('pending', 'won', 'lost')
+       AND b.created_at >= :startSql
+       AND b.created_at < :endSql
+     ORDER BY b.id DESC
+     LIMIT 400`,
+    {
+      marketId,
+      startSql: toMysqlDatetime(bounds.start),
+      endSql: toMysqlDatetime(bounds.end),
+    }
+  );
+  const kind = String(marketId || '').startsWith('jackpot-')
+    ? 'jackpot'
+    : String(marketId || '').startsWith('starline-')
+      ? 'starline'
+      : 'main';
+  const winners = [];
+  for (const bid of bids || []) {
+    if (session === 'open') {
+      const jodiSangam = [
+        'jodi',
+        'jodi-bulk',
+        'jodi-family',
+        'red-jodi',
+        'cycle-jodi',
+        'digit-based-jodi',
+        'double-digit',
+        'full-sangam',
+        'half-sangam-a',
+        'half-sangam-b',
+      ].includes(bid.gameId);
+      if (jodiSangam) continue;
+      if (bid.session === 'close') continue;
+    } else if (session === 'close') {
+      const jodiSangam = [
+        'jodi',
+        'jodi-bulk',
+        'jodi-family',
+        'red-jodi',
+        'cycle-jodi',
+        'digit-based-jodi',
+        'double-digit',
+        'full-sangam',
+        'half-sangam-a',
+        'half-sangam-b',
+      ].includes(bid.gameId);
+      if (!jodiSangam && bid.session !== 'close') continue;
+    }
+    if (!isWinningBid(bid, result, marketId)) continue;
+    const winAmount = await payoutFor(kind, bid.gameId, bid.points);
+    winners.push({
+      bidId: bid.id,
+      userId: bid.userId,
+      name: bid.name || 'User',
+      phone: bid.phone || '',
+      gameName: bid.gameName || bid.gameId,
+      number: bid.number,
+      points: Number(bid.points || 0),
+      session: bid.session || 'open',
+      winAmount,
+    });
+  }
+  return winners;
+}
+
+async function reverseMarketResult({ marketId, session, resultDate }) {
+  await ensureDeclareColumns();
   const markets = await query(
-    `SELECT id, name FROM markets WHERE id = :id LIMIT 1`,
+    `SELECT id, name, open_time AS openTime, close_time AS closeTime
+     FROM markets WHERE id = :id LIMIT 1`,
     { id: marketId }
   );
   if (!markets[0]) {
@@ -164,6 +347,13 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
     err.code = 'NOT_FOUND';
     throw err;
   }
+
+  const date =
+    resultDate ||
+    (isSlotMarketId(marketId)
+      ? istDateString()
+      : marketGameDateForMarket(markets[0].openTime, markets[0].closeTime));
+  const sess = session === 'open' ? 'open' : 'close';
 
   const daily = await query(
     `SELECT id, result, result_declared AS declared
@@ -201,7 +391,7 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
 
   const { start, end } = isSlotMarketId(marketId)
     ? require('../utils/istDate').istDayBounds(date)
-    : marketGameDayBounds(date);
+    : marketBidBounds(date, markets[0].openTime, markets[0].closeTime);
   const startSql = toMysqlDatetime(start);
   const endSql = toMysqlDatetime(end);
   const sessionSql =
@@ -236,10 +426,12 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
 
     let reversedWins = 0;
     let deducted = 0;
+    const affected = new Set();
 
     for (const bid of bids || []) {
       const payout = Number(bid.winAmount || 0);
       if (bid.status === 'won' && payout > 0) {
+        affected.add(bid.userId);
         const [wallets] = await conn.execute(
           `SELECT balance FROM wallets WHERE user_id = :userId FOR UPDATE`,
           { userId: bid.userId }
@@ -252,17 +444,12 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
             { balance: nextBal, userId: bid.userId }
           );
           await conn.execute(
-            `INSERT INTO wallet_ledger
-              (user_id, type, amount, balance_after, note, ref_type, ref_id)
-             VALUES
-              (:userId, 'adjust', :amount, :balanceAfter, :note, 'bid_reverse', :refId)`,
-            {
-              userId: bid.userId,
-              amount: -payout,
-              balanceAfter: nextBal,
-              note: `Bid reverse · ${markets[0].name} · ${sess} · ${date}`,
-              refId: String(bid.id),
-            }
+            `DELETE FROM wallet_ledger
+             WHERE user_id = :userId
+               AND type = 'win'
+               AND ref_type = 'bids'
+               AND ref_id = :refId`,
+            { userId: bid.userId, refId: String(bid.id) }
           );
           deducted += payout;
         }
@@ -292,18 +479,21 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
       `UPDATE market_daily
        SET result = :result,
            result_declared = :declared,
-           result_updated_at = NOW()
+           result_updated_at = NOW(),
+           open_declared_at = IF(:keepOpen = 1, open_declared_at, NULL),
+           close_declared_at = NULL
        WHERE id = :id`,
       {
         id: daily[0].id,
         result: nextResult,
         declared: nextDeclared,
+        keepOpen: sess === 'close' && parsed.hasOpen ? 1 : 0,
       }
     );
 
     const liveDate = isSlotMarketId(marketId)
       ? istDateString()
-      : marketGameDateString();
+      : marketGameDateForMarket(markets[0].openTime, markets[0].closeTime);
     if (date === liveDate) {
       await conn.execute(
         `UPDATE markets SET result = :result, result_updated_at = NOW() WHERE id = :id`,
@@ -316,6 +506,7 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
       deducted,
       nextResult,
       bidCount: (bids || []).length,
+      affectedUsers: affected.size,
     };
   });
 
@@ -327,11 +518,16 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
     marketName: markets[0].name,
     date,
     session: sess,
+    bidsUpdated: out.bidCount,
+    winnersDeleted: out.reversedWins,
+    amountDeducted: out.deducted,
+    affectedUsers: out.affectedUsers,
     ...out,
   };
 }
 
 module.exports = {
   declareMarketResult,
+  previewMarketResult,
   reverseMarketResult,
 };

@@ -2,6 +2,7 @@ const mysql = require('mysql2/promise');
 const { config } = require('./env');
 
 let pool;
+const utcReady = new WeakSet();
 
 function getPool() {
   if (!pool) {
@@ -23,14 +24,28 @@ function getPool() {
   return pool;
 }
 
+/** TIMESTAMP values follow the session clock; force UTC before mysql2 reads them. */
+async function ensureUtc(conn) {
+  if (utcReady.has(conn)) return;
+  await conn.query("SET time_zone = '+00:00'");
+  utcReady.add(conn);
+}
+
 async function query(sql, params) {
-  const [rows] = await getPool().execute(sql, params);
-  return rows;
+  const conn = await getPool().getConnection();
+  try {
+    await ensureUtc(conn);
+    const [rows] = await conn.execute(sql, params);
+    return rows;
+  } finally {
+    conn.release();
+  }
 }
 
 async function withTransaction(fn) {
   const conn = await getPool().getConnection();
   try {
+    await ensureUtc(conn);
     await conn.beginTransaction();
     const result = await fn(conn);
     await conn.commit();

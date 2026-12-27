@@ -1,5 +1,10 @@
 const express = require('express');
-const { getAppSettings, withdrawPublicConfig, bidPublicConfig } = require('../../services/appSettings');
+const {
+  getAppSettings,
+  withdrawPublicConfig,
+  bidPublicConfig,
+  supportPublicConfig,
+} = require('../../services/appSettings');
 const { listAllRates, publicByKind } = require('../../services/gameRates');
 const { requireAuth } = require('../../middleware/auth');
 const { getPublicNotices } = require('../../services/noticeService');
@@ -20,8 +25,10 @@ router.get('/config', async (_req, res, next) => {
       config: {
         callNumber: s.callNumber,
         whatsappNumber: s.whatsappNumber,
+        support: supportPublicConfig(s),
         telegramLink: s.telegramLink,
         website: s.website,
+        howToPlayVideoUrl: s.howToPlayVideoUrl || '',
         gameStatus: s.gameStatus,
         welcomeBonus: s.welcomeBonus,
         deposit: {

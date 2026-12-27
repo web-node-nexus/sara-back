@@ -7,6 +7,8 @@ const { createPayment } = require('../payments/imb');
 const { creditDepositFromOrder, tryCreditIfImbPaid } = require('./service');
 const { config } = require('../../config/env');
 const { expandBidLedgerRows } = require('../../services/expandBidLedger');
+const { repairUserBidLedger } = require('../../services/bidLedgerSync');
+const { toIso } = require('../../utils/toIso');
 const {
   getAppSettings,
   validateDepositAmount,
@@ -14,6 +16,7 @@ const {
   countUserWithdrawsToday,
   withdrawPublicConfig,
 } = require('../../services/appSettings');
+const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
 
 const router = express.Router();
 
@@ -36,17 +39,46 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
   try {
     const limit = Math.min(Number(req.query.limit) || 50, 300);
     const cursor = req.query.cursor ? Number(req.query.cursor) : null;
+    const kind = String(req.query.kind || '').trim().toLowerCase();
+    let kindSql = '';
+    if (kind === 'add_fund') kindSql = `AND ${ADD_FUND_SQL}`;
+    else if (kind === 'withdraw') kindSql = `AND l.type = 'withdraw'`;
+    else {
+      try {
+        await repairUserBidLedger(req.user.id);
+      } catch (repairErr) {
+        console.warn('[ledger] bid repair skipped:', repairErr.message);
+      }
+    }
+
+    const hideBidUpdateSql =
+      kind === 'add_fund' || kind === 'withdraw'
+        ? ''
+        : `AND NOT (
+             l.type = 'adjust'
+             AND (l.ref_type = 'bid_update' OR l.note LIKE 'Bid update #%')
+           )`;
+
     const rows = await query(
-      `SELECT id, type, amount, balance_after AS balanceAfter, note,
-              ref_id AS refId, created_at AS createdAt
-       FROM wallet_ledger
-       WHERE user_id = :userId
-         AND (:cursor IS NULL OR id < :cursor)
-       ORDER BY id DESC
+      `SELECT l.id, l.type, l.amount, l.balance_after AS balanceAfter, l.note,
+              l.ref_type AS refType, l.ref_id AS refId, l.created_at AS createdAt
+       FROM wallet_ledger l
+       WHERE l.user_id = :userId
+         AND (:cursor IS NULL OR l.id < :cursor)
+         ${kindSql}
+         ${hideBidUpdateSql}
+       ORDER BY l.id DESC
        LIMIT ${limit}`,
       { userId: req.user.id, cursor }
     );
-    const items = await expandBidLedgerRows(req.user.id, rows);
+    const expanded =
+      kind === 'add_fund' || kind === 'withdraw'
+        ? rows
+        : await expandBidLedgerRows(req.user.id, rows);
+    const items = expanded.map((row) => ({
+      ...row,
+      createdAt: toIso(row.createdAt),
+    }));
     const nextCursor = rows.length ? rows[rows.length - 1].id : null;
     res.json({ ok: true, items, nextCursor });
   } catch (err) {

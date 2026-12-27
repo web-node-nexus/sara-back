@@ -7,8 +7,44 @@ const {
   markAllNotificationsRead,
   countUnread,
 } = require('../../services/notificationService');
+const {
+  userNotificationsEnabled,
+  setUserNotificationsEnabled,
+} = require('../../services/userNotificationPrefs');
 
 const router = express.Router();
+
+router.get(
+  '/preferences',
+  requireAuth,
+  requireRole('player'),
+  async (req, res, next) => {
+    try {
+      const enabled = await userNotificationsEnabled(req.user.id);
+      res.json({ ok: true, enabled });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/preferences',
+  requireAuth,
+  requireRole('player'),
+  async (req, res, next) => {
+    try {
+      const body = z.object({ enabled: z.boolean() }).parse(req.body);
+      const enabled = await setUserNotificationsEnabled(
+        req.user.id,
+        body.enabled
+      );
+      res.json({ ok: true, enabled });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.get('/mine', requireAuth, requireRole('player'), async (req, res, next) => {
   try {

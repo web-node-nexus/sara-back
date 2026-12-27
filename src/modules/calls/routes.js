@@ -7,29 +7,98 @@ const {
   getFirebaseAdmin,
   sendCallPush,
 } = require('../../services/pushNotifications');
+const { getAppSettings, supportPublicConfig } = require('../../services/appSettings');
+const { getIceServers } = require('../../services/iceServers');
+const {
+  isUserSupportBlocked,
+  ensureSupportBlocksTable,
+} = require('../../services/supportBlocks');
 
 const router = express.Router();
+const RING_WINDOW_MS = 90 * 1000;
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  // Public TURN — required for many mobile/NAT networks (voice won't connect on STUN alone)
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-];
+async function pruneStaleIncoming(userId) {
+  const admin = getFirebaseAdmin();
+  if (!admin || !userId) return;
+  try {
+    const snap = await admin.database().ref(`incoming/${userId}`).get();
+    const val = snap.val() || {};
+    const cutoff = Date.now() - RING_WINDOW_MS;
+    const updates = {};
+    for (const [callId, invite] of Object.entries(val)) {
+      const created = Number(invite?.createdAt || 0);
+      if (!created || created < cutoff) updates[callId] = null;
+    }
+    if (Object.keys(updates).length) {
+      await admin.database().ref(`incoming/${userId}`).update(updates);
+    }
+  } catch (err) {
+    console.error('[call] prune incoming:', err.message);
+  }
+}
+
+let signalingReady = false;
+
+async function ensureCallSignalingSchema() {
+  if (signalingReady) return;
+  try {
+    await query(`SELECT offer_sdp, answer_sdp FROM call_invites LIMIT 1`);
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    try {
+      await query(`ALTER TABLE call_invites ADD COLUMN offer_sdp MEDIUMTEXT NULL`);
+    } catch (alterErr) {
+      if (alterErr.code !== 'ER_DUP_FIELDNAME') throw alterErr;
+    }
+    try {
+      await query(`ALTER TABLE call_invites ADD COLUMN answer_sdp MEDIUMTEXT NULL`);
+    } catch (alterErr) {
+      if (alterErr.code !== 'ER_DUP_FIELDNAME') throw alterErr;
+    }
+  }
+  try {
+    await query(
+      `ALTER TABLE call_invites
+         MODIFY COLUMN status ENUM('ringing','accepted','connected','rejected','ended')
+         NOT NULL DEFAULT 'ringing'`
+    );
+  } catch (err) {
+    console.error('[call] status enum:', err.message);
+  }
+  await query(
+    `CREATE TABLE IF NOT EXISTS call_ice_candidates (
+       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       call_id VARCHAR(32) NOT NULL,
+       uid VARCHAR(32) NOT NULL,
+       candidate TEXT NOT NULL,
+       sdp_mid VARCHAR(64) NULL,
+       sdp_mline_index INT NULL,
+       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       KEY idx_call_ice_call_id (call_id, id)
+     )`
+  );
+  signalingReady = true;
+}
+
+async function loadCallForUser(callId, userId) {
+  await ensureCallSignalingSchema();
+  const rows = await query(
+    `SELECT call_id AS callId, status, caller_id AS callerId,
+            callee_id AS calleeId, caller_name AS callerName,
+            thread_id AS threadId, offer_sdp AS offerSdp, answer_sdp AS answerSdp
+     FROM call_invites WHERE call_id = :callId LIMIT 1`,
+    { callId }
+  );
+  const row = rows[0];
+  if (!row) return { error: 404 };
+  if (
+    Number(row.callerId) !== Number(userId) &&
+    Number(row.calleeId) !== Number(userId)
+  ) {
+    return { error: 403 };
+  }
+  return { row };
+}
 
 /** Short-lived Firebase Auth custom token for RTDB signaling */
 router.post('/firebase-token', requireAuth, async (req, res, next) => {
@@ -67,6 +136,8 @@ router.post('/firebase-token', requireAuth, async (req, res, next) => {
  */
 router.get('/pending', requireAuth, async (req, res, next) => {
   try {
+    await ensureSupportBlocksTable();
+    void pruneStaleIncoming(req.user.id);
     const rows = await query(
       `SELECT call_id AS callId, thread_id AS threadId,
               caller_id AS callerId, callee_id AS calleeId,
@@ -74,6 +145,7 @@ router.get('/pending', requireAuth, async (req, res, next) => {
        FROM call_invites
        WHERE callee_id = :me AND status = 'ringing'
          AND created_at > (NOW() - INTERVAL 90 SECOND)
+         AND caller_id NOT IN (SELECT user_id FROM support_user_blocks)
        ORDER BY created_at DESC
        LIMIT 5`,
       { me: req.user.id }
@@ -91,6 +163,7 @@ router.get('/pending', requireAuth, async (req, res, next) => {
  */
 router.post('/', requireAuth, async (req, res, next) => {
   try {
+    await ensureCallSignalingSchema();
     const body = z
       .object({
         threadId: z.number().int().positive(),
@@ -115,6 +188,21 @@ router.post('/', requireAuth, async (req, res, next) => {
     let calleeId = null;
 
     if (isPlayer) {
+      const settings = await getAppSettings();
+      if (!supportPublicConfig(settings).supportChat) {
+        return res.status(403).json({
+          ok: false,
+          error: 'SUPPORT_CHAT_OFF',
+          message: 'Support chat is currently unavailable',
+        });
+      }
+      if (await isUserSupportBlocked(req.user.id)) {
+        return res.status(403).json({
+          ok: false,
+          error: 'SUPPORT_BLOCKED',
+          message: 'Support ne aapko block kar diya hai. Call nahi lag sakti.',
+        });
+      }
       if (thread.user_id !== req.user.id) {
         return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
       }
@@ -229,7 +317,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       calleeId,
       peerName: callee.name,
       peerRole: callee.role,
-      iceServers: ICE_SERVERS,
+      iceServers: await getIceServers(),
       databaseURL:
         process.env.FIREBASE_DATABASE_URL ||
         `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.firebaseio.com`,
@@ -334,7 +422,7 @@ router.get('/:callId/status', requireAuth, async (req, res, next) => {
     const rows = await query(
       `SELECT call_id AS callId, status, caller_id AS callerId,
               callee_id AS calleeId, caller_name AS callerName,
-              thread_id AS threadId
+              thread_id AS threadId, created_at AS createdAt
        FROM call_invites WHERE call_id = :callId LIMIT 1`,
       { callId }
     );
@@ -407,14 +495,144 @@ router.post('/:callId/status', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/:callId/config', requireAuth, async (req, res) => {
-  res.json({
-    ok: true,
-    iceServers: ICE_SERVERS,
-    databaseURL:
-      process.env.FIREBASE_DATABASE_URL ||
-      `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.firebaseio.com`,
-  });
+router.get('/:callId/config', requireAuth, async (req, res, next) => {
+  try {
+    const loaded = await loadCallForUser(String(req.params.callId || ''), req.user.id);
+    if (loaded.error === 404) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    if (loaded.error === 403) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    res.json({
+      ok: true,
+      iceServers: await getIceServers(),
+      databaseURL:
+        process.env.FIREBASE_DATABASE_URL ||
+        `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.firebaseio.com`,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:callId/signal', requireAuth, async (req, res, next) => {
+  try {
+    const callId = String(req.params.callId || '');
+    const loaded = await loadCallForUser(callId, req.user.id);
+    if (loaded.error === 404) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    if (loaded.error === 403) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const ice = await query(
+      `SELECT id, uid, candidate, sdp_mid AS sdpMid, sdp_mline_index AS sdpMLineIndex
+       FROM call_ice_candidates
+       WHERE call_id = :callId
+       ORDER BY id ASC
+       LIMIT 200`,
+      { callId }
+    );
+    res.json({
+      ok: true,
+      status: loaded.row.status,
+      offer: loaded.row.offerSdp
+        ? { type: 'offer', sdp: loaded.row.offerSdp }
+        : null,
+      answer: loaded.row.answerSdp
+        ? { type: 'answer', sdp: loaded.row.answerSdp }
+        : null,
+      ice,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:callId/offer', requireAuth, async (req, res, next) => {
+  try {
+    const callId = String(req.params.callId || '');
+    const body = z.object({ sdp: z.string().min(10).max(20000) }).parse(req.body);
+    const loaded = await loadCallForUser(callId, req.user.id);
+    if (loaded.error === 404) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    if (loaded.error === 403) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    if (Number(loaded.row.callerId) !== Number(req.user.id)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await query(
+      `UPDATE call_invites SET offer_sdp = :sdp WHERE call_id = :callId`,
+      { sdp: body.sdp, callId }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:callId/answer', requireAuth, async (req, res, next) => {
+  try {
+    const callId = String(req.params.callId || '');
+    const body = z.object({ sdp: z.string().min(10).max(20000) }).parse(req.body);
+    const loaded = await loadCallForUser(callId, req.user.id);
+    if (loaded.error === 404) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    if (loaded.error === 403) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    if (Number(loaded.row.calleeId) !== Number(req.user.id)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await query(
+      `UPDATE call_invites SET answer_sdp = :sdp WHERE call_id = :callId`,
+      { sdp: body.sdp, callId }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:callId/ice', requireAuth, async (req, res, next) => {
+  try {
+    const callId = String(req.params.callId || '');
+    const body = z
+      .object({
+        candidate: z.string().min(1).max(1000),
+        sdpMid: z.string().max(64).nullable().optional(),
+        sdpMLineIndex: z.number().int().nullable().optional(),
+      })
+      .parse(req.body);
+    const loaded = await loadCallForUser(callId, req.user.id);
+    if (loaded.error === 404) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    if (loaded.error === 403) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await query(
+      `INSERT INTO call_ice_candidates
+         (call_id, uid, candidate, sdp_mid, sdp_mline_index)
+       VALUES
+         (:callId, :uid, :candidate, :sdpMid, :sdpMLineIndex)`,
+      {
+        callId,
+        uid: String(req.user.id),
+        candidate: body.candidate,
+        sdpMid: body.sdpMid ?? null,
+        sdpMLineIndex:
+          body.sdpMLineIndex == null ? null : Number(body.sdpMLineIndex),
+      }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;

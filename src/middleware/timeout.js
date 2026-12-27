@@ -1,7 +1,18 @@
 const { config } = require('../config/env');
 
 /** Hard SLA: every request must finish under API_TIMEOUT_MS (default 2s) */
+function isSlowUpload(req) {
+  const url = String(req.originalUrl || req.url || '');
+  return (
+    url.includes('/media') ||
+    url.includes('/how-to-play-video') ||
+    url.includes('/calls') ||
+    url.startsWith('/uploads')
+  );
+}
+
 function requestTimeout(req, res, next) {
+  if (isSlowUpload(req)) return next();
   const ms = config.apiTimeoutMs;
   const started = Date.now();
   res.setHeader('X-Request-Timeout-Ms', String(ms));

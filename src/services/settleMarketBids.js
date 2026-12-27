@@ -13,11 +13,13 @@ const { buildBidLedgerNote } = require('./bidLedgerNote');
 const {
   isSlotMarketId,
   istDayBounds,
-  marketGameDayBounds,
+  marketBidBounds,
   toMysqlDatetime,
   marketGameDateString,
+  marketGameDateForMarket,
   shiftIstDate,
 } = require('../utils/istDate');
+const { ensureDeclareColumns } = require('./marketDaily');
 
 const JODI_GAMES = new Set([
   'jodi',
@@ -132,14 +134,36 @@ async function settleMarketBids({
     return { settled: 0, won: 0, skipped: true };
   }
 
-  const date = resultDate || marketGameDateString();
+  await ensureDeclareColumns();
+  const marketRows = await query(
+    `SELECT open_time AS openTime, close_time AS closeTime
+     FROM markets WHERE id = :id LIMIT 1`,
+    { id: marketId }
+  );
+  const openTime = marketRows[0]?.openTime;
+  const closeTime = marketRows[0]?.closeTime;
+  const date =
+    resultDate ||
+    (isSlotMarketId(marketId)
+      ? require('../utils/istDate').istDateString()
+      : marketGameDateForMarket(openTime, closeTime));
   const bounds = isSlotMarketId(marketId)
     ? istDayBounds(date)
-    : marketGameDayBounds(date);
+    : marketBidBounds(date, openTime, closeTime);
+
+  const daily = await query(
+    `SELECT result, result_updated_at AS resultUpdatedAt,
+            open_declared_at AS openDeclaredAt,
+            close_declared_at AS closeDeclaredAt
+     FROM market_daily
+     WHERE market_id = :marketId AND result_date = :date
+     LIMIT 1`,
+    { marketId, date }
+  );
 
   const bids = await query(
     `SELECT id, user_id AS userId, game_id AS gameId, game_name AS gameName,
-            number_value AS number, points, session, status
+            number_value AS number, points, session, status, created_at AS createdAt
      FROM bids
      WHERE market_id = :marketId
        AND status = 'pending'
@@ -164,7 +188,8 @@ async function settleMarketBids({
 
   await withTransaction(async (conn) => {
     for (const b of ready) {
-      const won = isWinningBid(b, result, marketId);
+      const late = bidPlacedAfterResult(b, daily[0], parsed, marketId);
+      const won = !late && isWinningBid(b, result, marketId);
       const [upd] = await conn.execute(
         `UPDATE bids
          SET status = :status, win_amount = 0
@@ -243,6 +268,152 @@ async function settleMarketBids({
   return { settled: ready.length, won: wonCount, skipped: false };
 }
 
+function bidDeclareCutoff(bid, daily, parsed, marketId) {
+  if (!daily) return null;
+  if (String(marketId || '').startsWith('jackpot-')) {
+    return daily.closeDeclaredAt || daily.openDeclaredAt || daily.resultUpdatedAt;
+  }
+  if (SANGAM_GAMES.has(bid.gameId) || JODI_GAMES.has(bid.gameId)) {
+    return daily.closeDeclaredAt || daily.resultUpdatedAt;
+  }
+  const session = bid.session === 'close' ? 'close' : 'open';
+  if (session === 'close') {
+    return daily.closeDeclaredAt || (parsed?.hasClose ? daily.resultUpdatedAt : null);
+  }
+  return daily.openDeclaredAt || daily.resultUpdatedAt;
+}
+
+function bidPlacedAfterResult(bid, daily, parsed, marketId) {
+  const cutoff = bidDeclareCutoff(bid, daily, parsed, marketId);
+  if (!cutoff) return false;
+  const bidTs = new Date(bid.createdAt).getTime();
+  const cutTs = new Date(cutoff).getTime();
+  if (!Number.isFinite(bidTs) || !Number.isFinite(cutTs)) return false;
+  return bidTs >= cutTs;
+}
+
+function bidInSession(bid, session) {
+  if (session !== 'open' && session !== 'close') return true;
+  if (session === 'close') {
+    return (
+      bid.session === 'close' ||
+      JODI_GAMES.has(bid.gameId) ||
+      SANGAM_GAMES.has(bid.gameId)
+    );
+  }
+  return (
+    (bid.session === 'open' || !bid.session) &&
+    !JODI_GAMES.has(bid.gameId) &&
+    !SANGAM_GAMES.has(bid.gameId)
+  );
+}
+
+/**
+ * Count bids / winners / profit for a session result without writing.
+ * statuses: pending for preview, won+lost after declare.
+ */
+async function summarizeMarketBids({
+  marketId,
+  result,
+  resultDate,
+  session,
+  statuses = ['pending'],
+}) {
+  const empty = {
+    bidCount: 0,
+    bidAmount: 0,
+    winnerCount: 0,
+    winAmount: 0,
+    profit: 0,
+  };
+  if (!marketId || String(marketId).startsWith('starline-')) return empty;
+
+  const parsed = parseMatkaResult(result);
+  if (!parsed.hasOpen && session !== 'close') return empty;
+
+  await ensureDeclareColumns();
+  const marketRows = await query(
+    `SELECT open_time AS openTime, close_time AS closeTime
+     FROM markets WHERE id = :id LIMIT 1`,
+    { id: marketId }
+  );
+  const date =
+    resultDate ||
+    marketGameDateForMarket(marketRows[0]?.openTime, marketRows[0]?.closeTime);
+  const bounds = isSlotMarketId(marketId)
+    ? istDayBounds(date)
+    : marketBidBounds(date, marketRows[0]?.openTime, marketRows[0]?.closeTime);
+  const allowed = new Set(['pending', 'won', 'lost']);
+  const statusList = (statuses || ['pending'])
+    .map((s) => String(s))
+    .filter((s) => allowed.has(s));
+  if (!statusList.length) return empty;
+  const statusSql = statusList.map((s) => `'${s}'`).join(', ');
+
+  const daily = await query(
+    `SELECT result_updated_at AS resultUpdatedAt,
+            open_declared_at AS openDeclaredAt,
+            close_declared_at AS closeDeclaredAt
+     FROM market_daily
+     WHERE market_id = :marketId AND result_date = :date
+     LIMIT 1`,
+    { marketId, date }
+  );
+
+  const bids = await query(
+    `SELECT id, user_id AS userId, game_id AS gameId, game_name AS gameName,
+            number_value AS number, points, session, status, win_amount AS winAmount,
+            created_at AS createdAt
+     FROM bids
+     WHERE market_id = :marketId
+       AND status IN (${statusSql})
+       AND created_at >= :startSql
+       AND created_at < :endSql`,
+    {
+      marketId,
+      startSql: toMysqlDatetime(bounds.start),
+      endSql: toMysqlDatetime(bounds.end),
+    }
+  );
+
+  const kind = rateKind(marketId);
+  let bidCount = 0;
+  let bidAmount = 0;
+  let winnerCount = 0;
+  let winAmount = 0;
+
+  for (const bid of bids || []) {
+    if (!bidInSession(bid, session)) continue;
+    if (
+      statuses.includes('pending') &&
+      !canSettleBid(bid, parsed, marketId)
+    ) {
+      continue;
+    }
+    bidCount += 1;
+    bidAmount += Number(bid.points || 0);
+    const late = bidPlacedAfterResult(bid, daily[0], parsed, marketId);
+    const won =
+      !late &&
+      (bid.status === 'won' ||
+        (bid.status === 'pending' && isWinningBid(bid, result, marketId)));
+    if (!won) continue;
+    winnerCount += 1;
+    const stored = Number(bid.winAmount || 0);
+    winAmount += stored > 0 ? stored : await payoutFor(kind, bid.gameId, bid.points);
+  }
+
+  bidAmount = Math.round(bidAmount * 100) / 100;
+  winAmount = Math.round(winAmount * 100) / 100;
+  return {
+    bidCount,
+    bidAmount,
+    winnerCount,
+    winAmount,
+    profit: Math.round((bidAmount - winAmount) * 100) / 100,
+  };
+}
+
 /** Pay any pending winners whose result is already declared. */
 async function settleDeclaredPendingBids() {
   const from = shiftIstDate(marketGameDateString(), -14);
@@ -284,7 +455,9 @@ async function settleDeclaredPendingBids() {
 module.exports = {
   settleMarketBids,
   settleDeclaredPendingBids,
+  summarizeMarketBids,
   isWinningBid,
+  bidPlacedAfterResult,
   JODI_GAMES,
   SANGAM_GAMES,
 };
