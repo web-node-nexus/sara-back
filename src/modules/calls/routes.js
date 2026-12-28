@@ -13,9 +13,58 @@ const {
   isUserSupportBlocked,
   ensureSupportBlocksTable,
 } = require('../../services/supportBlocks');
+const { ensureCallSchema } = require('../../services/callSchema');
+const {
+  RING_TIMEOUT_MS,
+  RING_TIMEOUT_SEC,
+  signDeclineToken,
+  verifyDeclineToken,
+  loadCall,
+  ringRemainingMs,
+  finishCall,
+  markAccepted,
+  markConnected,
+  refreshCall,
+} = require('../../services/callLifecycle');
 
 const router = express.Router();
-const RING_WINDOW_MS = 90 * 1000;
+
+function isParticipant(call, userId) {
+  return (
+    Number(call.callerId) === Number(userId) ||
+    Number(call.calleeId) === Number(userId)
+  );
+}
+
+function callStatusPayload(call) {
+  return {
+    callId: call.callId,
+    status: call.status,
+    endReason: call.endReason || null,
+    callerId: call.callerId,
+    calleeId: call.calleeId,
+    callerName: call.callerName,
+    threadId: call.threadId,
+    createdAt: call.createdAt,
+    ringTimeoutMs: RING_TIMEOUT_MS,
+    ringRemainingMs: ringRemainingMs(call),
+  };
+}
+
+/** Loads the call and rejects non-participants; returns null after responding. */
+async function participantCall(req, res) {
+  const callId = String(req.params.callId || '');
+  const call = callId ? await loadCall(callId) : null;
+  if (!call) {
+    res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    return null;
+  }
+  if (!isParticipant(call, req.user.id)) {
+    res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    return null;
+  }
+  return call;
+}
 
 async function pruneStaleIncoming(userId) {
   const admin = getFirebaseAdmin();
@@ -23,7 +72,7 @@ async function pruneStaleIncoming(userId) {
   try {
     const snap = await admin.database().ref(`incoming/${userId}`).get();
     const val = snap.val() || {};
-    const cutoff = Date.now() - RING_WINDOW_MS;
+    const cutoff = Date.now() - RING_TIMEOUT_MS;
     const updates = {};
     for (const [callId, invite] of Object.entries(val)) {
       const created = Number(invite?.createdAt || 0);
@@ -74,9 +123,10 @@ async function ensureCallSignalingSchema() {
        sdp_mid VARCHAR(64) NULL,
        sdp_mline_index INT NULL,
        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-       KEY idx_call_ice_call_id (call_id, id)
+       KEY idx_call_ice_call_id (call_id, id      )
      )`
   );
+  await ensureCallSchema();
   signalingReady = true;
 }
 
@@ -85,7 +135,8 @@ async function loadCallForUser(callId, userId) {
   const rows = await query(
     `SELECT call_id AS callId, status, caller_id AS callerId,
             callee_id AS calleeId, caller_name AS callerName,
-            thread_id AS threadId, offer_sdp AS offerSdp, answer_sdp AS answerSdp
+            thread_id AS threadId, offer_sdp AS offerSdp, answer_sdp AS answerSdp,
+            end_reason AS endReason
      FROM call_invites WHERE call_id = :callId LIMIT 1`,
     { callId }
   );
@@ -137,20 +188,26 @@ router.post('/firebase-token', requireAuth, async (req, res, next) => {
 router.get('/pending', requireAuth, async (req, res, next) => {
   try {
     await ensureSupportBlocksTable();
+    await ensureCallSignalingSchema();
     void pruneStaleIncoming(req.user.id);
     const rows = await query(
       `SELECT call_id AS callId, thread_id AS threadId,
               caller_id AS callerId, callee_id AS calleeId,
-              caller_name AS callerName, status, created_at AS createdAt
+              caller_name AS callerName, status, created_at AS createdAt,
+              TIMESTAMPDIFF(SECOND, created_at, NOW()) AS ageSec
        FROM call_invites
-       WHERE callee_id = :me AND status = 'ringing'
-         AND created_at > (NOW() - INTERVAL 90 SECOND)
+       WHERE callee_id = :me AND status = 'ringing' AND logged_at IS NULL
+         AND created_at > (NOW() - INTERVAL ${RING_TIMEOUT_SEC} SECOND)
          AND caller_id NOT IN (SELECT user_id FROM support_user_blocks)
        ORDER BY created_at DESC
        LIMIT 5`,
       { me: req.user.id }
     );
-    res.json({ ok: true, items: rows });
+    const items = rows.map(({ ageSec, ...row }) => ({
+      ...row,
+      ringRemainingMs: ringRemainingMs({ status: row.status, ageSec }),
+    }));
+    res.json({ ok: true, items, ringTimeoutMs: RING_TIMEOUT_MS });
   } catch (err) {
     next(err);
   }
@@ -307,6 +364,8 @@ router.post('/', requireAuth, async (req, res, next) => {
       threadId: thread.id,
       callerId,
       callerName: caller?.name || 'Caller',
+      ringTimeoutMs: RING_TIMEOUT_MS,
+      declineToken: signDeclineToken(callId, calleeId),
     }).catch((err) => console.error('[call] push:', err.message));
 
     res.status(201).json({
@@ -317,6 +376,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       calleeId,
       peerName: callee.name,
       peerRole: callee.role,
+      ringTimeoutMs: RING_TIMEOUT_MS,
       iceServers: await getIceServers(),
       databaseURL:
         process.env.FIREBASE_DATABASE_URL ||
@@ -327,89 +387,84 @@ router.post('/', requireAuth, async (req, res, next) => {
   }
 });
 
-/** Clear ringing invite (accept / reject) */
+async function syncAnswered(call) {
+  const admin = getFirebaseAdmin();
+  if (!admin) return;
+  await admin
+    .database()
+    .ref(`calls/${call.callId}/meta`)
+    .update({ status: call.status, updatedAt: Date.now() })
+    .catch(() => null);
+  await admin
+    .database()
+    .ref(`incoming/${call.calleeId}/${call.callId}`)
+    .remove()
+    .catch(() => null);
+}
+
+/** Callee answered: clear the ringing invite. */
 router.post('/:callId/clear-invite', requireAuth, async (req, res, next) => {
   try {
-    const callId = String(req.params.callId || '');
-    await query(
-      `UPDATE call_invites
-       SET status = 'accepted'
-       WHERE call_id = :callId AND callee_id = :me AND status = 'ringing'`,
-      { callId, me: req.user.id }
-    ).catch(() => null);
-
-    const admin = getFirebaseAdmin();
-    if (admin && callId) {
-      await admin
-        .database()
-        .ref(`incoming/${req.user.id}/${callId}`)
-        .remove()
-        .catch(() => null);
+    const call = await participantCall(req, res);
+    if (!call) return;
+    if (Number(call.calleeId) !== Number(req.user.id)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
-    res.json({ ok: true });
+    const current = await markAccepted(call.callId, req.user.id);
+    if (current && current.status === 'accepted') await syncAnswered(current);
+    res.json({ ok: true, ...callStatusPayload(current || call) });
   } catch (err) {
     next(err);
   }
 });
 
-/** Reject invite */
+/** Callee declined. */
 router.post('/:callId/reject', requireAuth, async (req, res, next) => {
   try {
-    const callId = String(req.params.callId || '');
-    await query(
-      `UPDATE call_invites
-       SET status = 'rejected'
-       WHERE call_id = :callId AND callee_id = :me`,
-      { callId, me: req.user.id }
-    ).catch(() => null);
-
-    const admin = getFirebaseAdmin();
-    if (admin && callId) {
-      await admin
-        .database()
-        .ref(`calls/${callId}/meta`)
-        .update({ status: 'rejected', endedAt: Date.now() })
-        .catch(() => null);
-      await admin
-        .database()
-        .ref(`incoming/${req.user.id}/${callId}`)
-        .remove()
-        .catch(() => null);
+    const call = await participantCall(req, res);
+    if (!call) return;
+    if (Number(call.calleeId) !== Number(req.user.id)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
+    await finishCall(call.callId, { reason: 'rejected', byUserId: req.user.id });
+    const current = await loadCall(call.callId);
+    res.json({ ok: true, ...callStatusPayload(current || call) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * "Decline" pressed on the native ringing notification. The app may not be
+ * running, so the push carries a per-call HMAC instead of a session token.
+ */
+router.post('/:callId/push-decline', async (req, res, next) => {
+  try {
+    const body = z
+      .object({ token: z.string().min(16).max(128) })
+      .parse(req.body || {});
+    const call = await loadCall(String(req.params.callId || ''));
+    if (!call || !verifyDeclineToken(call.callId, call.calleeId, body.token)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await finishCall(call.callId, {
+      reason: 'rejected',
+      byUserId: call.calleeId,
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);
   }
 });
 
-/** End call + clear callee invite */
+/** Hang up (caller cancel while ringing becomes a missed call). */
 router.post('/:callId/end', requireAuth, async (req, res, next) => {
   try {
-    const callId = String(req.params.callId || '');
-    await query(
-      `UPDATE call_invites SET status = 'ended' WHERE call_id = :callId`,
-      { callId }
-    ).catch(() => null);
-
-    const admin = getFirebaseAdmin();
-    if (admin && callId) {
-      const snap = await admin.database().ref(`calls/${callId}/meta`).get();
-      const meta = snap.val() || {};
-      await admin
-        .database()
-        .ref(`calls/${callId}/meta`)
-        .update({ status: 'ended', endedAt: Date.now() })
-        .catch(() => null);
-      const calleeId = meta.calleeId;
-      if (calleeId) {
-        await admin
-          .database()
-          .ref(`incoming/${calleeId}/${callId}`)
-          .remove()
-          .catch(() => null);
-      }
-    }
-    res.json({ ok: true });
+    const call = await participantCall(req, res);
+    if (!call) return;
+    await finishCall(call.callId, { reason: 'hangup', byUserId: req.user.id });
+    const current = await loadCall(call.callId);
+    res.json({ ok: true, ...callStatusPayload(current || call) });
   } catch (err) {
     next(err);
   }
@@ -418,78 +473,49 @@ router.post('/:callId/end', requireAuth, async (req, res, next) => {
 /** Get call status (API poll fallback) */
 router.get('/:callId/status', requireAuth, async (req, res, next) => {
   try {
-    const callId = String(req.params.callId || '');
-    const rows = await query(
-      `SELECT call_id AS callId, status, caller_id AS callerId,
-              callee_id AS calleeId, caller_name AS callerName,
-              thread_id AS threadId, created_at AS createdAt
-       FROM call_invites WHERE call_id = :callId LIMIT 1`,
-      { callId }
-    );
-    if (!rows[0]) {
-      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
-    }
-    const row = rows[0];
-    if (
-      Number(row.callerId) !== Number(req.user.id) &&
-      Number(row.calleeId) !== Number(req.user.id)
-    ) {
-      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
-    }
-    res.json({ ok: true, ...row });
+    const call = await participantCall(req, res);
+    if (!call) return;
+    const current = await refreshCall(call.callId);
+    res.json({ ok: true, ...callStatusPayload(current || call) });
   } catch (err) {
     next(err);
   }
 });
 
-/** Update call status (accepted / connected) without Firebase */
+/** Update call status without Firebase */
 router.post('/:callId/status', requireAuth, async (req, res, next) => {
   try {
-    const callId = String(req.params.callId || '');
     const body = z
       .object({
         status: z.enum(['accepted', 'connected', 'rejected', 'ended']),
       })
       .parse(req.body);
+    const call = await participantCall(req, res);
+    if (!call) return;
+    const isCallee = Number(call.calleeId) === Number(req.user.id);
 
-    const rows = await query(
-      `SELECT caller_id AS callerId, callee_id AS calleeId
-       FROM call_invites WHERE call_id = :callId LIMIT 1`,
-      { callId }
-    );
-    if (!rows[0]) {
-      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
-    }
-    const row = rows[0];
-    if (
-      Number(row.callerId) !== Number(req.user.id) &&
-      Number(row.calleeId) !== Number(req.user.id)
-    ) {
-      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
-    }
-
-    await query(
-      `UPDATE call_invites SET status = :status WHERE call_id = :callId`,
-      { callId, status: body.status }
-    );
-
-    const admin = getFirebaseAdmin();
-    if (admin) {
-      await admin
-        .database()
-        .ref(`calls/${callId}/meta`)
-        .update({ status: body.status, updatedAt: Date.now() })
-        .catch(() => null);
-      if (body.status === 'accepted' || body.status === 'connected') {
-        await admin
-          .database()
-          .ref(`incoming/${row.calleeId}/${callId}`)
-          .remove()
-          .catch(() => null);
+    let current = call;
+    if (body.status === 'accepted') {
+      if (!isCallee) {
+        return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
       }
+      current = await markAccepted(call.callId, req.user.id);
+      if (current?.status === 'accepted') await syncAnswered(current);
+    } else if (body.status === 'connected') {
+      current = await markConnected(call.callId);
+      if (current?.status === 'connected') await syncAnswered(current);
+    } else if (body.status === 'rejected') {
+      if (!isCallee) {
+        return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+      }
+      await finishCall(call.callId, { reason: 'rejected', byUserId: req.user.id });
+      current = await loadCall(call.callId);
+    } else {
+      await finishCall(call.callId, { reason: 'hangup', byUserId: req.user.id });
+      current = await loadCall(call.callId);
     }
 
-    res.json({ ok: true, status: body.status });
+    res.json({ ok: true, ...callStatusPayload(current || call) });
   } catch (err) {
     next(err);
   }
@@ -537,6 +563,7 @@ router.get('/:callId/signal', requireAuth, async (req, res, next) => {
     res.json({
       ok: true,
       status: loaded.row.status,
+      endReason: loaded.row.endReason || null,
       offer: loaded.row.offerSdp
         ? { type: 'offer', sdp: loaded.row.offerSdp }
         : null,

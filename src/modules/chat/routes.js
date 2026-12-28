@@ -31,10 +31,21 @@ function shapeMessage(row, reactions) {
     replyText,
     replyAttachmentKind,
     replyAttachmentName,
+    callId,
+    callOutcome,
+    callDurationSec,
     ...message
   } = row;
   return {
     ...message,
+    call:
+      message.kind === 'call'
+        ? {
+            callId,
+            outcome: callOutcome || 'completed',
+            durationSec: callDurationSec == null ? null : Number(callDurationSec),
+          }
+        : null,
     replyTo: replyId
       ? {
           id: replyId,
@@ -335,6 +346,8 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
 
     const rows = await query(
       `SELECT m.id, m.sender_role AS sender, m.sender_id AS senderId, m.text,
+              m.kind, m.call_id AS callId, m.call_outcome AS callOutcome,
+              m.call_duration_sec AS callDurationSec,
               m.attachment_kind AS attachmentKind,
               m.attachment_name AS attachmentName,
               m.attachment_uri AS attachmentUri,

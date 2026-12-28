@@ -10,6 +10,7 @@
 const { config } = require('../config/env');
 const { query } = require('../config/db');
 const { isKindEnabled } = require('./notificationSettings');
+const { ensureCallSchema } = require('./callSchema');
 const {
   userNotificationsEnabled,
   ensureNotificationsEnabledColumn,
@@ -219,7 +220,62 @@ async function sendChatPush({
   });
 }
 
-/** Incoming call push (high priority). */
+function stringifyData(data) {
+  const out = {};
+  for (const [k, v] of Object.entries(data || {})) {
+    if (v == null) continue;
+    out[k] = String(v);
+  }
+  return out;
+}
+
+/**
+ * Devices running the native call UI receive data-only pushes (the app renders
+ * a full-screen ringing notification itself); older builds still need a
+ * system-rendered notification block.
+ */
+async function getCallTokensForUser(userId) {
+  await ensureCallSchema();
+  const rows = await query(
+    `SELECT token, call_ui AS callUi FROM device_tokens
+     WHERE user_id = :userId AND is_active = 1`,
+    { userId }
+  );
+  const native = [];
+  const legacy = [];
+  for (const row of rows) {
+    if (!row.token) continue;
+    (Number(row.callUi) === 1 ? native : legacy).push(row.token);
+  }
+  return { native, legacy };
+}
+
+async function multicast(admin, tokens, message, label) {
+  if (!tokens.length) return { sent: 0, failed: 0 };
+  try {
+    const result = await admin
+      .messaging()
+      .sendEachForMulticast({ ...message, tokens });
+    await deactivateInvalidTokens(tokens, result.responses);
+    console.log(`[fcm] ${label} ${result.successCount}/${tokens.length}`);
+    return { sent: result.successCount, failed: result.failureCount };
+  } catch (err) {
+    console.error(`[fcm] ${label} failed:`, err.message);
+    return { sent: 0, failed: tokens.length, error: err.message };
+  }
+}
+
+function mergeResults(...results) {
+  return results.reduce(
+    (acc, r) => ({
+      sent: acc.sent + (r.sent || 0),
+      failed: acc.failed + (r.failed || 0),
+    }),
+    { sent: 0, failed: 0 }
+  );
+}
+
+/** Incoming call push (high priority, expires with the ring window). */
 async function sendCallPush({
   recipientUserId,
   title,
@@ -228,6 +284,8 @@ async function sendCallPush({
   threadId,
   callerId,
   callerName,
+  ringTimeoutMs = 45 * 1000,
+  declineToken,
 }) {
   if (!(await isKindEnabled('call'))) {
     return { sent: 0, skipped: 'disabled' };
@@ -235,37 +293,97 @@ async function sendCallPush({
   const admin = getFirebaseAdmin();
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
 
-  const tokens = await getActiveTokensForUser(recipientUserId);
-  if (!tokens.length) return { sent: 0, skipped: 'no_tokens' };
+  const { native, legacy } = await getCallTokensForUser(recipientUserId);
+  if (!native.length && !legacy.length) return { sent: 0, skipped: 'no_tokens' };
 
-  const payload = {
-    tokens,
-    notification: {
-      title: title || 'Incoming call',
-      body: body || 'Someone is calling…',
-    },
-    data: {
-      type: 'incoming_call',
-      callId: String(callId),
-      threadId: String(threadId || ''),
-      callerId: String(callerId || ''),
-      callerName: String(callerName || 'Caller'),
-    },
-    android: { ...highPriorityAndroid('calls', { sticky: true }), ttl: 60 * 1000 },
-    apns: highPriorityApns({ contentAvailable: true }),
-  };
+  const ttl = Math.max(5000, Number(ringTimeoutMs) || 45000);
+  const data = stringifyData({
+    type: 'incoming_call',
+    callId,
+    threadId: threadId || '',
+    callerId: callerId || '',
+    callerName: callerName || 'Caller',
+    ringTimeoutMs: ttl,
+    sentAt: Date.now(),
+  });
+  const label = `call push → user ${recipientUserId}`;
 
-  try {
-    const result = await admin.messaging().sendEachForMulticast(payload);
-    await deactivateInvalidTokens(tokens, result.responses);
-    console.log(
-      `[fcm] Call push ${result.successCount}/${tokens.length} → user ${recipientUserId}`
-    );
-    return { sent: result.successCount, failed: result.failureCount };
-  } catch (err) {
-    console.error('[fcm] call push failed:', err.message);
-    return { sent: 0, error: err.message };
+  const nativeResult = await multicast(
+    admin,
+    native,
+    {
+      data: { ...data, ...stringifyData({ declineToken }) },
+      android: { priority: 'high', ttl },
+    },
+    `${label} (native)`
+  );
+  const legacyResult = await multicast(
+    admin,
+    legacy,
+    {
+      notification: {
+        title: title || 'Incoming call',
+        body: body || 'Someone is calling…',
+      },
+      data,
+      android: { ...highPriorityAndroid('calls', { sticky: true }), ttl },
+      apns: highPriorityApns({ contentAvailable: true }),
+    },
+    `${label} (legacy)`
+  );
+  return mergeResults(nativeResult, legacyResult);
+}
+
+/**
+ * Stop the ringing UI on the callee's devices. When `missed` is set the
+ * device also shows a "Missed voice call" notification.
+ */
+async function sendCallEndedPush({
+  recipientUserId,
+  callId,
+  threadId,
+  callerName,
+  missed,
+}) {
+  if (!(await isKindEnabled('call'))) {
+    return { sent: 0, skipped: 'disabled' };
   }
+  const admin = getFirebaseAdmin();
+  if (!admin) return { sent: 0, skipped: 'no_firebase' };
+
+  const { native, legacy } = await getCallTokensForUser(recipientUserId);
+  const name = callerName || 'Caller';
+  const label = `call ended push → user ${recipientUserId}`;
+
+  const nativeResult = await multicast(
+    admin,
+    native,
+    {
+      data: stringifyData({
+        type: 'call_ended',
+        callId,
+        threadId: threadId || '',
+        callerName: name,
+        missed: missed ? '1' : '0',
+      }),
+      android: { priority: 'high', ttl: 10 * 60 * 1000 },
+    },
+    `${label} (native)`
+  );
+  if (!missed) return nativeResult;
+
+  const legacyResult = await multicast(
+    admin,
+    legacy,
+    {
+      notification: { title: 'Missed voice call', body: name },
+      data: stringifyData({ type: 'chat', threadId: threadId || '', callId }),
+      android: highPriorityAndroid('chat'),
+      apns: highPriorityApns(),
+    },
+    `${label} (legacy)`
+  );
+  return mergeResults(nativeResult, legacyResult);
 }
 
 /**
@@ -472,6 +590,7 @@ module.exports = {
   sendToTokenList,
   sendChatPush,
   sendCallPush,
+  sendCallEndedPush,
   sendAdminActivityPush,
   notifyAdminActivity,
   notifyMarketResult,

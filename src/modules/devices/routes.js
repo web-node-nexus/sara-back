@@ -2,6 +2,7 @@ const express = require('express');
 const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth } = require('../../middleware/auth');
+const { ensureCallSchema } = require('../../services/callSchema');
 
 const router = express.Router();
 
@@ -12,22 +13,29 @@ router.post('/register', requireAuth, async (req, res, next) => {
       .object({
         token: z.string().min(10).max(512),
         platform: z.enum(['ios', 'android', 'web']).default('android'),
+        /** Build renders its own full-screen call UI from data-only pushes. */
+        callUi: z.boolean().optional(),
       })
       .parse(req.body);
 
+    await ensureCallSchema();
+    const callUi = body.callUi === true && body.platform === 'android' ? 1 : 0;
+
     // Upsert: reassign token to current user if it already exists
     await query(
-      `INSERT INTO device_tokens (user_id, token, platform, is_active)
-       VALUES (:userId, :token, :platform, 1)
+      `INSERT INTO device_tokens (user_id, token, platform, is_active, call_ui)
+       VALUES (:userId, :token, :platform, 1, :callUi)
        ON DUPLICATE KEY UPDATE
          user_id = VALUES(user_id),
          platform = VALUES(platform),
+         call_ui = VALUES(call_ui),
          is_active = 1,
          updated_at = CURRENT_TIMESTAMP`,
       {
         userId: req.user.id,
         token: body.token,
         platform: body.platform,
+        callUi,
       }
     );
 

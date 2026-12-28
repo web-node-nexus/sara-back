@@ -1,21 +1,12 @@
 const { query } = require('../config/db');
+const { columnExists, memoizeSchema } = require('./schemaUtils');
+const { ensureCallSchema } = require('./callSchema');
 
 const EMOJI_PATTERN =
   /^(?:\p{Extended_Pictographic}|\p{Emoji_Component}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3)+$/u;
 const EMOJI_GLYPH = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u;
 
-let schemaReady = null;
-
-async function columnExists(table, column) {
-  const rows = await query(
-    `SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.COLUMNS
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND COLUMN_NAME = :column`,
-    { table, column }
-  );
-  return Number(rows[0]?.n || 0) > 0;
-}
-
-/** Mirrors migration 042 so a deploy without `migrate` cannot break chat. */
+/** Mirrors migrations 042/043 so a deploy without `migrate` cannot break chat. */
 async function applyChatFeatureSchema() {
   if (!(await columnExists('chat_messages', 'reply_to_id'))) {
     await query(
@@ -41,17 +32,10 @@ async function applyChatFeatureSchema() {
          REFERENCES users(id) ON DELETE CASCADE
      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
   );
+  await ensureCallSchema();
 }
 
-async function ensureChatFeatureSchema() {
-  if (!schemaReady) {
-    schemaReady = applyChatFeatureSchema().catch((err) => {
-      schemaReady = null;
-      throw err;
-    });
-  }
-  return schemaReady;
-}
+const ensureChatFeatureSchema = memoizeSchema(applyChatFeatureSchema);
 
 function isValidReactionEmoji(value) {
   const emoji = String(value || '');
