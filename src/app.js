@@ -7,6 +7,7 @@ const rateLimit = require('express-rate-limit');
 const { requestTimeout } = require('./middleware/timeout');
 const { errorHandler } = require('./middleware/errorHandler');
 const { requireAuth } = require('./middleware/auth');
+const { maskCustomerContactsForProviders } = require('./middleware/maskCustomerContacts');
 
 const authRoutes = require('./modules/auth/routes');
 const walletRoutes = require('./modules/wallet/routes');
@@ -119,6 +120,7 @@ function createApp() {
     legacyHeaders: false,
   });
   app.use('/api/', limiter);
+  app.use(['/api/v1/admin', '/api/v1/chat', '/api/v1/calls'], maskCustomerContactsForProviders);
 
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/wallet', walletRoutes);
