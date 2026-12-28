@@ -8,8 +8,45 @@ const {
   getSupportBlock,
 } = require('../../services/supportBlocks');
 const { getAppSettings, supportPublicConfig } = require('../../services/appSettings');
+const {
+  ensureChatFeatureSchema,
+  isValidReactionEmoji,
+  reactionsByMessage,
+  findReplyTarget,
+  findMessageThread,
+  setMessageReaction,
+} = require('../../services/chatMessages');
 
 const router = express.Router();
+
+function canAccessThread(threadUserId, user) {
+  if (user.role === 'admin' || user.role === 'provider') return true;
+  return Number(threadUserId) === Number(user.id);
+}
+
+function shapeMessage(row, reactions) {
+  const {
+    replyId,
+    replySender,
+    replyText,
+    replyAttachmentKind,
+    replyAttachmentName,
+    ...message
+  } = row;
+  return {
+    ...message,
+    replyTo: replyId
+      ? {
+          id: replyId,
+          sender: replySender,
+          text: replyText || '',
+          attachmentKind: replyAttachmentKind || null,
+          attachmentName: replyAttachmentName || null,
+        }
+      : null,
+    reactions: reactions || [],
+  };
+}
 
 function clipPreview(value) {
   let text = String(value || '').replace(/\s+/g, ' ').trim();
@@ -279,15 +316,11 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
       return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
     }
 
-    const isProvider =
-      req.user.role === 'provider' || req.user.role === 'admin';
-    const allowed =
-      req.user.role === 'admin' ||
-      thread.user_id === req.user.id ||
-      isProvider;
-    if (!allowed) {
+    if (!canAccessThread(thread.user_id, req.user)) {
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
+
+    await ensureChatFeatureSchema();
 
     // Double tick: mark other party's "sent" messages as delivered
     const otherRole =
@@ -301,23 +334,37 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
     );
 
     const rows = await query(
-      `SELECT id, sender_role AS sender, sender_id AS senderId, text,
-              attachment_kind AS attachmentKind,
-              attachment_name AS attachmentName,
-              attachment_uri AS attachmentUri,
-              attachment_duration_ms AS attachmentDurationMs,
-              status, created_at AS createdAt
-       FROM chat_messages
-       WHERE thread_id = :threadId
-         AND (:cursor IS NULL OR id < :cursor)
-       ORDER BY id DESC
+      `SELECT m.id, m.sender_role AS sender, m.sender_id AS senderId, m.text,
+              m.attachment_kind AS attachmentKind,
+              m.attachment_name AS attachmentName,
+              m.attachment_uri AS attachmentUri,
+              m.attachment_duration_ms AS attachmentDurationMs,
+              m.status, m.created_at AS createdAt,
+              r.id AS replyId,
+              r.sender_role AS replySender,
+              LEFT(r.text, 300) AS replyText,
+              r.attachment_kind AS replyAttachmentKind,
+              r.attachment_name AS replyAttachmentName
+       FROM chat_messages m
+       LEFT JOIN chat_messages r ON r.id = m.reply_to_id
+       WHERE m.thread_id = :threadId
+         AND (:cursor IS NULL OR m.id < :cursor)
+       ORDER BY m.id DESC
        LIMIT ${limit}`,
       { threadId, cursor }
     );
 
+    const reactions = await reactionsByMessage(
+      rows.map((r) => r.id),
+      req.user.id
+    );
+    const items = rows
+      .map((row) => shapeMessage(row, reactions.get(Number(row.id))))
+      .reverse();
+
     res.json({
       ok: true,
-      items: rows.reverse(),
+      items,
       nextCursor: rows.length ? rows[0].id : null,
       thread: {
         id: thread.id,
@@ -353,6 +400,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
             durationMs: z.number().int().positive().optional(),
           })
           .optional(),
+        replyToId: z.number().int().positive().optional(),
       })
       .parse(req.body);
 
@@ -367,13 +415,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
       return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
     }
 
-    const isProvider =
-      req.user.role === 'provider' || req.user.role === 'admin';
-    const allowed =
-      req.user.role === 'admin' ||
-      thread.user_id === req.user.id ||
-      isProvider;
-    if (!allowed) {
+    if (!canAccessThread(thread.user_id, req.user)) {
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
 
@@ -406,6 +448,16 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
           : text
     );
 
+    await ensureChatFeatureSchema();
+    const replyToId = await findReplyTarget(threadId, body.replyToId);
+    if (body.replyToId && !replyToId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'INVALID_REPLY',
+        message: 'The message you are replying to is no longer available.',
+      });
+    }
+
     // First provider reply claims the thread
     const shouldClaim =
       senderRole === 'provider' && !thread.claimed_provider_id;
@@ -413,15 +465,16 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
     const msg = await withTransaction(async (conn) => {
       const [ins] = await conn.execute(
         `INSERT INTO chat_messages
-          (thread_id, sender_role, sender_id, text,
+          (thread_id, sender_role, sender_id, reply_to_id, text,
            attachment_kind, attachment_name, attachment_uri, attachment_duration_ms, status)
          VALUES
-          (:threadId, :senderRole, :senderId, :text,
+          (:threadId, :senderRole, :senderId, :replyToId, :text,
            :kind, :name, :uri, :durationMs, 'sent')`,
         {
           threadId,
           senderRole,
           senderId: req.user.id,
+          replyToId,
           text,
           kind: body.attachment?.kind || null,
           name: body.attachment?.name || null,
@@ -518,5 +571,55 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
     next(err);
   }
 });
+
+router.post(
+  '/messages/:messageId/reactions',
+  requireAuth,
+  rejectIfPlayerSupportOff,
+  async (req, res, next) => {
+    try {
+      const messageId = Number(req.params.messageId);
+      if (!Number.isInteger(messageId) || messageId <= 0) {
+        return res.status(400).json({ ok: false, error: 'INVALID_MESSAGE' });
+      }
+      const body = z
+        .object({ emoji: z.string().max(32).nullable().optional() })
+        .parse(req.body || {});
+      const emoji = body.emoji ? body.emoji.trim() : null;
+      if (emoji && !isValidReactionEmoji(emoji)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'INVALID_EMOJI',
+          message: 'Please choose a valid emoji.',
+        });
+      }
+
+      await ensureChatFeatureSchema();
+      const message = await findMessageThread(messageId);
+      if (!message) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      if (!canAccessThread(message.threadUserId, req.user)) {
+        return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+      }
+      if (req.user.role === 'player' && (await isUserSupportBlocked(req.user.id))) {
+        return res.status(403).json({
+          ok: false,
+          error: 'SUPPORT_BLOCKED',
+          message: 'Support has blocked you. You cannot call or send messages.',
+        });
+      }
+
+      const reactions = await setMessageReaction({
+        messageId,
+        userId: req.user.id,
+        emoji,
+      });
+      res.json({ ok: true, messageId, reactions });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 module.exports = router;
