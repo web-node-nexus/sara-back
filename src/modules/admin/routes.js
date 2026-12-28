@@ -14,6 +14,10 @@ const {
   rejectWithdraw,
   approveWithGateway,
 } = require('../../services/withdrawals');
+const { loadPlayerDeposits } = require('../../services/playerDeposits');
+const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
+const { STATEMENT_TYPES, loadPlayerStatement } = require('../../services/playerStatement');
+const { addFundByStaff } = require('../../services/staffFunds');
 
 const router = express.Router();
 
@@ -133,8 +137,23 @@ router.get(
         isAdmin && req.query.providerId
           ? Number(req.query.providerId)
           : req.user.id;
+      const search = z
+        .string()
+        .trim()
+        .max(60)
+        .catch('')
+        .parse(req.query.q ?? '');
 
-      // Shared inbox: assigned players OR anyone with a support thread
+      // Search looks across every player; otherwise the shared inbox:
+      // assigned players OR anyone with a support thread.
+      const scopeSql =
+        search.length >= 2
+          ? `AND (u.name LIKE :q OR u.phone LIKE :q OR u.login_id LIKE :q)`
+          : `AND (
+               :isAdmin = 1
+               OR u.provider_id = :providerId
+               OR EXISTS (SELECT 1 FROM chat_threads t WHERE t.user_id = u.id)
+             )`;
       const rows = await query(
         `SELECT u.id, u.name, u.phone, u.login_id AS loginId, u.status,
                 u.provider_id AS providerId,
@@ -156,16 +175,14 @@ router.get(
            FROM wallet_ledger WHERE type = 'deposit' GROUP BY user_id
          ) d ON d.user_id = u.id
          WHERE u.role = 'player'
-           AND (
-             :isAdmin = 1
-             OR u.provider_id = :providerId
-             OR EXISTS (
-               SELECT 1 FROM chat_threads t WHERE t.user_id = u.id
-             )
-           )
+           ${scopeSql}
          ORDER BY u.id DESC
          LIMIT ${limit}`,
-        { providerId, isAdmin: isAdmin ? 1 : 0 }
+        {
+          providerId,
+          isAdmin: isAdmin ? 1 : 0,
+          q: `%${search.replace(/[\\%_]/g, '\\$&')}%`,
+        }
       );
       const blocked = await blockedUserIdSet(rows.map((r) => r.id));
       res.json({
@@ -206,41 +223,119 @@ router.get(
       if (!user) {
         return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
       }
-      if (req.user.role === 'provider') {
-        const assigned = Number(user.providerId) === Number(req.user.id);
-        const hasThread = !!user.threadId;
-        if (!assigned && !hasThread) {
-          return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
-        }
-      }
-      const bids = await query(
-        `SELECT id, market_name AS marketName, game_name AS gameName, number_value AS number,
-                points, status, created_at AS createdAt
-         FROM bids WHERE user_id = :id ORDER BY id DESC LIMIT 50`,
-        { id }
-      );
-      const txns = await query(
-        `SELECT id, type, amount, balance_after AS balanceAfter, note, created_at AS createdAt
-         FROM wallet_ledger WHERE user_id = :id ORDER BY id DESC LIMIT 50`,
-        { id }
-      );
-      const depositTotal = txns
-        .filter((t) => t.type === 'deposit')
-        .reduce((s, t) => s + Number(t.amount || 0), 0);
-      const block = await getSupportBlock(id);
+      const [bids, txns, totals, deposits, withdrawals, block] = await Promise.all([
+        query(
+          `SELECT id, market_name AS marketName, game_name AS gameName, number_value AS number,
+                  points, status, created_at AS createdAt
+           FROM bids WHERE user_id = :id ORDER BY id DESC LIMIT 50`,
+          { id }
+        ),
+        query(
+          `SELECT id, type, amount, balance_after AS balanceAfter, note, created_at AS createdAt
+           FROM wallet_ledger WHERE user_id = :id ORDER BY id DESC LIMIT 50`,
+          { id }
+        ),
+        query(
+          `SELECT
+             (SELECT COUNT(*) FROM bids WHERE user_id = :id) AS bidCount,
+             (SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger
+               WHERE user_id = :id AND type = 'win') AS winTotal`,
+          { id }
+        ),
+        loadPlayerDeposits(id),
+        loadPlayerWithdrawals(id),
+        getSupportBlock(id),
+      ]);
       res.json({
         ok: true,
         user: {
           ...user,
+          walletBalance: Number(user.walletBalance || 0),
           supportBlocked: !!block,
           blockedByName: block?.blockedByName || null,
         },
         bids,
         txns,
         stats: {
-          bidCount: bids.length,
-          depositTotal,
+          bidCount: Number(totals[0]?.bidCount || 0),
+          depositTotal: deposits.summary.total,
+          withdrawTotal: withdrawals.summary.paidTotal,
+          withdrawPending: withdrawals.summary.pending,
+          winTotal: Number(totals[0]?.winTotal || 0),
         },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.get(
+  '/users/:id/statement',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const q = z
+        .object({
+          type: z.enum(STATEMENT_TYPES).catch('all'),
+          cursor: z.coerce.number().int().positive().optional().catch(undefined),
+          limit: z.coerce.number().int().min(1).max(100).catch(30),
+        })
+        .parse(req.query);
+      const users = await query(
+        `SELECT u.id, u.name, COALESCE(w.balance, 0) AS balance
+         FROM users u LEFT JOIN wallets w ON w.user_id = u.id
+         WHERE u.id = :id AND u.role = 'player' LIMIT 1`,
+        { id }
+      );
+      if (!users[0]) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      const statement = await loadPlayerStatement(users[0], {
+        type: q.type,
+        limit: q.limit,
+        cursor: q.cursor,
+        hideBidUpdates: true,
+      });
+      res.json({ ok: true, ...statement });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/users/:id/add-fund',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const body = z
+        .object({
+          amount: z
+            .number()
+            .positive()
+            .max(500000)
+            .refine((n) => Math.round(n * 100) === n * 100, 'Max 2 decimal places'),
+          note: z.string().trim().max(120).optional(),
+          allowDuplicate: z.boolean().optional(),
+        })
+        .parse(req.body);
+      const out = await addFundByStaff({
+        userId: id,
+        amount: body.amount,
+        note: body.note,
+        actorId: req.user.id,
+        allowDuplicate: !!body.allowDuplicate,
+      });
+      res.status(201).json({
+        ok: true,
+        balance: out.balance,
+        amount: out.amount,
+        ledgerId: out.ledgerId,
       });
     } catch (err) {
       next(err);

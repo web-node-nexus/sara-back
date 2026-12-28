@@ -3,8 +3,8 @@
  * each transition (requested, approved/processing, paid, rejected, failed).
  */
 const { query } = require('../config/db');
-const { sendToTokenList } = require('./pushNotifications');
 const { notifySystemEvent } = require('./notificationService');
+const { alertAdmins } = require('./adminAlerts');
 
 function inr(amount) {
   const n = Number(amount || 0);
@@ -106,20 +106,6 @@ function adminMessage(event, wr, name) {
   }
 }
 
-async function activeAdminTokens(excludeUserId) {
-  const rows = await query(
-    `SELECT DISTINCT dt.token
-     FROM device_tokens dt
-     INNER JOIN users u ON u.id = dt.user_id
-     WHERE dt.is_active = 1
-       AND u.role = 'admin'
-       AND u.status = 'active'
-       AND (:exclude IS NULL OR u.id <> :exclude)`,
-    { exclude: excludeUserId ? Number(excludeUserId) : null }
-  );
-  return rows.map((r) => r.token).filter(Boolean);
-}
-
 async function loadContext(withdrawId) {
   const rows = await query(
     `SELECT w.*, u.name AS user_name, u.phone
@@ -164,15 +150,12 @@ async function notifyWithdrawEvent(event, withdrawId, opts = {}) {
   }
   if (forAdmin) {
     jobs.push(
-      activeAdminTokens(opts.actorId).then((tokens) =>
-        sendToTokenList({
-          tokens,
-          title: forAdmin.title,
-          body: forAdmin.message,
-          channelId: 'account',
-          data: { ...data, type: 'withdraw_admin', kind: 'withdraw' },
-        })
-      )
+      alertAdmins({
+        title: forAdmin.title,
+        body: forAdmin.message,
+        data: { ...data, type: 'withdraw_admin', kind: 'withdraw' },
+        excludeUserId: opts.actorId,
+      })
     );
   }
   await Promise.allSettled(jobs);

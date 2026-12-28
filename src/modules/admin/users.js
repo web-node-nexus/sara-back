@@ -1,9 +1,8 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
-const { query, withTransaction } = require('../../config/db');
+const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
-const cache = require('../../config/redis');
 const { notifyAdminActivity, sendAdminActivityPush } = require('../../services/pushNotifications');
 const { toIso } = require('../../utils/toIso');
 const {
@@ -13,6 +12,7 @@ const {
 } = require('../../utils/paymentMethods');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
+const { adjustPlayerWallet } = require('../../services/walletAdjust');
 
 const router = express.Router();
 
@@ -459,63 +459,15 @@ router.post(
         })
         .parse(req.body);
 
-      const out = await withTransaction(async (conn) => {
-        const [users] = await conn.execute(
-          `SELECT id FROM users WHERE id = ? AND role = 'player' LIMIT 1`,
-          [id]
-        );
-        if (!users[0]) {
-          const err = new Error('User not found');
-          err.status = 404;
-          throw err;
-        }
-        const [wallets] = await conn.execute(
-          `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
-          [id]
-        );
-        if (!wallets[0]) {
-          await conn.execute(
-            `INSERT INTO wallets (user_id, balance) VALUES (?, 0)`,
-            [id]
-          );
-        }
-        const [again] = await conn.execute(
-          `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
-          [id]
-        );
-        let balance = Number(again[0].balance);
-        const amt = Number(body.amount);
-        if (body.direction === 'credit') balance += amt;
-        else {
-          if (balance < amt) {
-            const err = new Error('Insufficient balance');
-            err.status = 400;
-            throw err;
-          }
-          balance -= amt;
-        }
-        await conn.execute(
-          `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
-          [balance, id]
-        );
-        await conn.execute(
-          `INSERT INTO wallet_ledger
-            (user_id, type, amount, balance_after, note, ref_type)
-           VALUES (?, 'adjust', ?, ?, ?, 'admin_adjust')`,
-          [
-            id,
-            body.direction === 'credit' ? amt : -amt,
-            balance,
-            body.note ||
-              `Admin ${body.direction} ₹${amt}`,
-          ]
-        );
-        return { balance };
+      const out = await adjustPlayerWallet({
+        userId: id,
+        amount: body.amount,
+        direction: body.direction,
+        note: body.note || `Admin ${body.direction} ₹${Number(body.amount)}`,
+        actorId: req.user.id,
       });
 
-      await cache.del(`wallet:${id}`);
-
-      const amt = Number(body.amount);
+      const amt = out.amount;
       if (body.direction === 'credit') {
         notifyAdminActivity(id, {
           title: 'Amount added',
