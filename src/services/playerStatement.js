@@ -6,6 +6,7 @@
 const { query } = require('../config/db');
 const { ADD_FUND_SQL } = require('../utils/addFundHistory');
 const { toIso } = require('../utils/toIso');
+const { EDIT_REF_TYPE, ensureAddMoneyEditSchema } = require('./addMoneyEdits');
 
 const STATEMENT_TYPES = ['all', 'win', 'add', 'withdraw', 'bid'];
 
@@ -82,7 +83,7 @@ function matchWithdraw(row, requests, used) {
 
 function typeFilterSql(type) {
   if (type === 'win') return `AND l.type = 'win'`;
-  if (type === 'add') return `AND ${ADD_FUND_SQL}`;
+  if (type === 'add') return `AND (${ADD_FUND_SQL} OR l.ref_type = '${EDIT_REF_TYPE}')`;
   if (type === 'withdraw') return `AND l.type = 'withdraw'`;
   if (type === 'bid') return `AND l.type = 'bid'`;
   return '';
@@ -139,6 +140,46 @@ async function loadStaffNames(rows) {
       `${s.name || 'Staff'} (${s.role === 'admin' ? 'Admin' : 'Support'})`,
     ])
   );
+}
+
+/** Old/new amounts for edit rows, and the latest amount for edited originals. */
+async function loadAddMoneyEdits(rows) {
+  const correctionIds = rows
+    .filter((r) => String(r.refType || '') === EDIT_REF_TYPE)
+    .map((r) => Number(r.id));
+  const originalIds = rows
+    .filter((r) => r.type === 'adjust' && Number(r.amount) > 0 && String(r.refType || '') !== EDIT_REF_TYPE)
+    .map((r) => Number(r.id));
+  const result = { byCorrection: {}, latestByOriginal: {} };
+  if (!correctionIds.length && !originalIds.length) return result;
+
+  await ensureAddMoneyEditSchema();
+  const ids = [...new Set([...correctionIds, ...originalIds])];
+  const inList = namedIn('e', ids);
+  const edits = await query(
+    `SELECT x.id, x.ledger_id AS ledgerId, x.correction_ledger_id AS correctionId,
+            x.old_amount AS oldAmount, x.new_amount AS newAmount,
+            u.name AS editorName, u.role AS editorRole
+     FROM add_money_edits x
+     LEFT JOIN users u ON u.id = x.edited_by
+     WHERE x.correction_ledger_id IN (${inList.sql}) OR x.ledger_id IN (${inList.sql})
+     ORDER BY x.id ASC`,
+    inList.params
+  );
+  for (const x of edits) {
+    const editor = x.editorName
+      ? `${x.editorName} (${x.editorRole === 'admin' ? 'Admin' : 'Support'})`
+      : null;
+    if (x.correctionId) {
+      result.byCorrection[Number(x.correctionId)] = {
+        oldAmount: money(x.oldAmount),
+        newAmount: money(x.newAmount),
+        editor,
+      };
+    }
+    result.latestByOriginal[Number(x.ledgerId)] = money(x.newAmount);
+  }
+  return result;
 }
 
 function describeRow(r, ctx) {
@@ -202,6 +243,20 @@ function describeRow(r, ctx) {
     details.push({ label: 'Amount', value: rs(amt) });
     if (r.note) details.push({ label: 'Note', value: r.note });
     details.push({ label: 'Status', value: 'credit' });
+  } else if (ledgerType === 'adjust' && String(r.refType || '') === EDIT_REF_TYPE) {
+    const edit = ctx.edits.byCorrection[Number(r.id)];
+    title = 'Add Money Updated';
+    badge = 'UPDATED';
+    badgeTone = signed >= 0 ? 'add' : 'withdraw';
+    tab = 'Add';
+    if (edit) {
+      details.push({ label: 'Old Amount', value: rs(edit.oldAmount) });
+      details.push({ label: 'New Amount', value: rs(edit.newAmount) });
+    }
+    details.push({ label: signed >= 0 ? 'Extra Added' : 'Deducted', value: rs(amt) });
+    if (edit?.editor) details.push({ label: 'Updated by', value: edit.editor });
+    details.push({ label: 'Status', value: signed >= 0 ? 'credit' : 'debit' });
+    details.push({ label: 'Type', value: 'Manual' });
   } else if (ledgerType === 'adjust' && String(r.refType || '') === 'withdraw_request') {
     title = 'Withdraw Refund';
     badge = 'ADD';
@@ -230,6 +285,8 @@ function describeRow(r, ctx) {
       details.push({ label: isAdd ? 'Added by' : 'Changed by', value: staff });
     }
     if (r.note) details.push({ label: 'Note', value: r.note });
+    const updatedTo = ctx.edits.latestByOriginal[Number(r.id)];
+    if (updatedTo != null) details.push({ label: 'Updated to', value: rs(updatedTo) });
     details.push({ label: 'Status', value: signed >= 0 ? 'credit' : 'debit' });
     details.push({ label: 'Type', value: manual ? 'Manual' : 'Auto' });
   }
@@ -280,9 +337,10 @@ async function loadPlayerStatement(user, opts = {}) {
     { userId: user.id, cursor }
   );
 
-  const [bidsById, staffNames, withdraws] = await Promise.all([
+  const [bidsById, staffNames, edits, withdraws] = await Promise.all([
     loadBidsById(user.id, rows),
     loadStaffNames(rows),
+    loadAddMoneyEdits(rows),
     query(
       `SELECT id, amount, status, note, upi_id AS upiId,
               account_name AS accountName, account_number AS accountNumber,
@@ -296,7 +354,7 @@ async function loadPlayerStatement(user, opts = {}) {
     ),
   ]);
 
-  const ctx = { user, bidsById, staffNames, withdraws, usedWithdraw: new Set() };
+  const ctx = { user, bidsById, staffNames, edits, withdraws, usedWithdraw: new Set() };
   // Oldest first so auto-matched withdraw requests pair up in order.
   const items = [...rows].reverse().map((r) => describeRow(r, ctx)).reverse();
 

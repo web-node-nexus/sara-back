@@ -16,6 +16,12 @@ const {
   findMessageThread,
   setMessageReaction,
 } = require('../../services/chatMessages');
+const {
+  MAX_LENGTH: WELCOME_MAX_LENGTH,
+  getSupportWelcome,
+  updateSupportWelcome,
+  insertWelcomeIfFirstMessage,
+} = require('../../services/supportWelcome');
 
 const router = express.Router();
 
@@ -34,10 +40,12 @@ function shapeMessage(row, reactions) {
     callId,
     callOutcome,
     callDurationSec,
+    isAuto,
     ...message
   } = row;
   return {
     ...message,
+    auto: !!isAuto,
     call:
       message.kind === 'call'
         ? {
@@ -352,7 +360,7 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
               m.attachment_name AS attachmentName,
               m.attachment_uri AS attachmentUri,
               m.attachment_duration_ms AS attachmentDurationMs,
-              m.status, m.created_at AS createdAt,
+              m.status, m.created_at AS createdAt, m.is_auto AS isAuto,
               r.id AS replyId,
               r.sender_role AS replySender,
               LEFT(r.text, 300) AS replyText,
@@ -476,6 +484,13 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
       senderRole === 'provider' && !thread.claimed_provider_id;
 
     const msg = await withTransaction(async (conn) => {
+      const [locked] = await conn.execute(
+        `SELECT unread_for_provider, unread_for_user
+         FROM chat_threads WHERE id = :threadId FOR UPDATE`,
+        { threadId }
+      );
+      const counts = locked[0] || thread;
+
       const [ins] = await conn.execute(
         `INSERT INTO chat_messages
           (thread_id, sender_role, sender_id, reply_to_id, text,
@@ -496,12 +511,21 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
         }
       );
 
+      const autoReply =
+        senderRole === 'user'
+          ? await insertWelcomeIfFirstMessage(conn, {
+              threadId,
+              firstMessageId: ins.insertId,
+            })
+          : null;
+      const lastPreview = autoReply ? clipPreview(autoReply.text) : preview;
+
       const unreadProvider =
-        senderRole === 'user' ? Number(thread.unread_for_provider) + 1 : 0;
+        senderRole === 'user' ? Number(counts.unread_for_provider || 0) + 1 : 0;
       const unreadUser =
-        senderRole === 'provider'
-          ? Number(thread.unread_for_user || 0) + 1
-          : Number(thread.unread_for_user || 0);
+        senderRole === 'provider' || autoReply
+          ? Number(counts.unread_for_user || 0) + 1
+          : Number(counts.unread_for_user || 0);
 
       if (shouldClaim) {
         await updateThreadAfterMessage(
@@ -516,7 +540,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
                updated_at = CURRENT_TIMESTAMP
            WHERE id = :threadId`,
           {
-            preview,
+            preview: lastPreview,
             unreadProvider,
             unreadUser,
             claimId: req.user.id,
@@ -533,11 +557,11 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
                unread_for_user = :unreadUser,
                updated_at = CURRENT_TIMESTAMP
            WHERE id = :threadId`,
-          { preview, unreadProvider, unreadUser, threadId }
+          { preview: lastPreview, unreadProvider, unreadUser, threadId }
         );
       }
 
-      return { id: ins.insertId };
+      return { id: ins.insertId, autoReply };
     });
 
     // Push notifications
@@ -577,6 +601,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
       ok: true,
       messageId: msg.id,
       preview,
+      autoReply: msg.autoReply,
       claimed: shouldClaim,
       claimedProviderId: shouldClaim ? req.user.id : thread.claimed_provider_id,
     });
@@ -584,6 +609,50 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
     next(err);
   }
 });
+
+/** Shared greeting every provider sees and edits; one value for all players. */
+router.get(
+  '/welcome',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      res.json({ ok: true, welcome: await getSupportWelcome(), maxLength: WELCOME_MAX_LENGTH });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.put(
+  '/welcome',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          enabled: z.boolean().optional(),
+          message: z
+            .string()
+            .trim()
+            .max(WELCOME_MAX_LENGTH, `Keep the message under ${WELCOME_MAX_LENGTH} characters`)
+            .optional(),
+        })
+        .refine((v) => v.enabled !== undefined || v.message !== undefined, {
+          message: 'Nothing to update',
+        })
+        .parse(req.body || {});
+      const welcome = await updateSupportWelcome(body, req.user.id);
+      res.json({ ok: true, welcome, maxLength: WELCOME_MAX_LENGTH });
+    } catch (err) {
+      if (err.code === 'WELCOME_MESSAGE_REQUIRED') {
+        return res.status(400).json({ ok: false, error: err.code, message: err.message });
+      }
+      next(err);
+    }
+  }
+);
 
 router.post(
   '/messages/:messageId/reactions',

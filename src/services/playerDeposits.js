@@ -4,6 +4,7 @@
  */
 const { query } = require('../config/db');
 const { ADD_FUND_SQL, addFundChannel } = require('../utils/addFundHistory');
+const { EDIT_TOTALS_JOIN, ensureAddMoneyEditSchema } = require('./addMoneyEdits');
 
 const HISTORY_LIMIT = 100;
 
@@ -19,13 +20,15 @@ function txnIdFor(row, channel) {
 }
 
 async function loadPlayerDeposits(userId) {
+  await ensureAddMoneyEditSchema();
   const [totals] = await query(
     `SELECT
        COALESCE(SUM(CASE WHEN l.type = 'deposit' THEN l.amount ELSE 0 END), 0) AS auto,
-       COALESCE(SUM(CASE WHEN l.type = 'adjust' THEN l.amount ELSE 0 END), 0) AS manually,
+       COALESCE(SUM(CASE WHEN l.type = 'adjust' THEN l.amount + COALESCE(e.delta, 0) ELSE 0 END), 0) AS manually,
        SUM(l.type = 'deposit') AS autoCount,
        SUM(l.type = 'adjust') AS manualCount
      FROM wallet_ledger l
+     ${EDIT_TOTALS_JOIN}
      WHERE l.user_id = :userId
        AND ${ADD_FUND_SQL}`,
     { userId }
@@ -35,11 +38,14 @@ async function loadPlayerDeposits(userId) {
     `SELECT l.id, l.type, l.amount, l.note,
             l.ref_type AS refType, l.ref_id AS refId,
             l.created_at AS createdAt,
-            po.imb_ref AS gatewayRef
+            po.imb_ref AS gatewayRef,
+            COALESCE(e.delta, 0) AS editDelta,
+            COALESCE(e.editCount, 0) AS editCount
      FROM wallet_ledger l
      LEFT JOIN payment_orders po
        ON l.ref_type = 'payment_order'
       AND po.id = CAST(l.ref_id AS UNSIGNED)
+     ${EDIT_TOTALS_JOIN}
      WHERE l.user_id = :userId
        AND ${ADD_FUND_SQL}
      ORDER BY l.id DESC
@@ -52,7 +58,9 @@ async function loadPlayerDeposits(userId) {
     return {
       id: Number(row.id),
       channel,
-      amount: money(row.amount),
+      amount: money(Number(row.amount) + Number(row.editDelta || 0)),
+      originalAmount: money(row.amount),
+      edited: Number(row.editCount) > 0,
       txnId: txnIdFor(row, channel),
       note: row.note || '',
       status: 'success',

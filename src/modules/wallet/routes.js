@@ -47,7 +47,7 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
     const cursor = req.query.cursor ? Number(req.query.cursor) : null;
     const kind = String(req.query.kind || '').trim().toLowerCase();
     let kindSql = '';
-    if (kind === 'add_fund') kindSql = `AND ${ADD_FUND_SQL}`;
+    if (kind === 'add_fund') kindSql = `AND (${ADD_FUND_SQL} OR l.ref_type = 'add_money_edit')`;
     else if (kind === 'withdraw') kindSql = `AND l.type = 'withdraw'`;
     else {
       try {

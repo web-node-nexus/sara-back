@@ -11,6 +11,13 @@ const {
 const { parseMatkaResult } = require('../../utils/matkaResult');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
 const { loadPlayerStatement } = require('../../services/playerStatement');
+const {
+  EDIT_TOTALS_JOIN,
+  MAX_AMOUNT: ADD_MONEY_MAX,
+  ensureAddMoneyEditSchema,
+  editManualAddMoney,
+} = require('../../services/addMoneyEdits');
+const { notifyAdminActivity } = require('../../services/pushNotifications');
 const { syncBidLedgerAfterUpdate } = require('../../services/bidLedgerSync');
 const {
   marketGameDateString,
@@ -1207,13 +1214,18 @@ router.get(
         : 'all';
       const mobile = String(q.mobile || '').replace(/\D/g, '').slice(0, 15);
 
+      await ensureAddMoneyEditSchema();
       const rows = await query(
         `SELECT l.id, l.user_id AS userId, u.name, u.phone,
                 l.type, l.amount, l.balance_after AS balanceAfter,
                 l.note, l.ref_type AS refType, l.ref_id AS refId,
-                l.created_at AS createdAt
+                l.created_at AS createdAt,
+                COALESCE(e.delta, 0) AS editDelta,
+                COALESCE(e.editCount, 0) AS editCount,
+                e.editedAt
          FROM wallet_ledger l
          JOIN users u ON u.id = l.user_id
+         ${EDIT_TOTALS_JOIN}
          WHERE l.created_at >= :startSql
            AND l.created_at < :endSql
            AND ${ADD_FUND_SQL}
@@ -1229,7 +1241,8 @@ router.get(
 
       const summary = emptyAddSummary();
       const classified = rows.map((row) => {
-        const amount = money(row.amount);
+        const originalAmount = money(row.amount);
+        const amount = Math.round((originalAmount + money(row.editDelta)) * 100) / 100;
         const channel = addMoneyChannel(row);
         if (channel === 'upi') summary.upi = money(summary.upi + amount);
         else if (channel === 'manually') {
@@ -1244,6 +1257,10 @@ router.get(
           name: row.name || 'User',
           phone: row.phone || '',
           amount,
+          originalAmount,
+          edited: Number(row.editCount) > 0,
+          editedAt: row.editedAt || null,
+          editable: channel === 'manually',
           balanceAfter: money(row.balanceAfter),
           note: row.note || '',
           channel,
@@ -1272,6 +1289,54 @@ router.get(
         items,
       });
     } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Correct a manual Add Money credit; gateway/UPI deposits are not editable. */
+router.patch(
+  '/add-money/:ledgerId',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const ledgerId = z.coerce.number().int().positive().parse(req.params.ledgerId);
+      const body = z
+        .object({
+          amount: z
+            .number({ invalid_type_error: 'Enter a valid amount' })
+            .positive('Amount must be greater than zero')
+            .max(ADD_MONEY_MAX, `Amount cannot be more than ${ADD_MONEY_MAX}`),
+        })
+        .parse(req.body || {});
+
+      const out = await editManualAddMoney({
+        ledgerId,
+        newAmount: body.amount,
+        actorId: req.user.id,
+      });
+
+      const fmt = (n) => `₹${Number(n).toFixed(2)}`;
+      notifyAdminActivity(out.userId, {
+        title: 'Deposit amount updated',
+        body: `Your added amount was updated from ${fmt(out.oldAmount)} to ${fmt(
+          out.newAmount
+        )}. New balance: ${fmt(out.balance)}`,
+        activity: out.delta > 0 ? 'balance_credit' : 'balance_debit',
+        kind: out.delta > 0 ? 'deposit' : 'withdraw',
+        extra: {
+          amount: Math.abs(out.delta),
+          balance: out.balance,
+          direction: out.delta > 0 ? 'credit' : 'debit',
+        },
+      });
+
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      if (err.status && err.status < 500 && err.code) {
+        return res.status(err.status).json({ ok: false, error: err.code, message: err.message });
+      }
       next(err);
     }
   }

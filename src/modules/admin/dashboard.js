@@ -3,6 +3,11 @@ const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const { getAppSettings } = require('../../services/appSettings');
 const {
+  EDIT_REF_TYPE,
+  EDIT_TOTALS_JOIN,
+  ensureAddMoneyEditSchema,
+} = require('../../services/addMoneyEdits');
+const {
   istDateString,
   istDayBounds,
   toMysqlDatetime,
@@ -90,8 +95,9 @@ async function moneyBreakdown(start, end) {
     start && end
       ? 'AND wr.created_at >= :start AND wr.created_at < :end'
       : '';
-  const params = start && end ? { start, end } : {};
+  const params = start && end ? { start, end, editRef: EDIT_REF_TYPE } : { editRef: EDIT_REF_TYPE };
 
+  await ensureAddMoneyEditSchema();
   const [ledgerRows, wrRows] = await Promise.all([
     query(
       `SELECT
@@ -108,11 +114,13 @@ async function moneyBreakdown(start, end) {
              AND LOWER(COALESCE(l.note, '')) NOT LIKE '%cancel%'
              AND LOWER(COALESCE(l.note, '')) NOT LIKE '%reverse%'
            )
-         ) THEN l.amount ELSE 0 END), 0) AS manualCredit,
-         COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount < 0 THEN ABS(l.amount) ELSE 0 END), 0) AS manualDebit,
+         ) THEN l.amount + COALESCE(e.delta, 0) ELSE 0 END), 0) AS manualCredit,
+         COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount < 0
+           AND COALESCE(l.ref_type, '') <> :editRef THEN ABS(l.amount) ELSE 0 END), 0) AS manualDebit,
          COALESCE(SUM(CASE WHEN l.type = 'withdraw' THEN l.amount ELSE 0 END), 0) AS ledgerWithdraw,
          COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.ref_type = 'withdraw_request' AND l.amount > 0 THEN l.amount ELSE 0 END), 0) AS withdrawRefund
        FROM wallet_ledger l
+       ${EDIT_TOTALS_JOIN}
        WHERE 1=1 ${dateSql}`,
       params
     ),
