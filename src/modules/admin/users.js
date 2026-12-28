@@ -11,6 +11,7 @@ const {
   pruneDuplicatePayments,
   upsertPaymentMethod,
 } = require('../../utils/paymentMethods');
+const { loadPlayerDeposits } = require('../../services/playerDeposits');
 
 const router = express.Router();
 
@@ -241,11 +242,7 @@ router.get(
          FROM wallet_ledger WHERE user_id = :id AND type = 'win'`,
         { id }
       );
-      const [depAgg] = await query(
-        `SELECT COALESCE(SUM(amount), 0) AS totalDeposit
-         FROM wallet_ledger WHERE user_id = :id AND type = 'deposit'`,
-        { id }
-      );
+      const depositHistory = await loadPlayerDeposits(id);
       const [wdAgg] = await query(
         `SELECT COALESCE(SUM(amount), 0) AS totalWithdraw
          FROM wallet_ledger WHERE user_id = :id AND type = 'withdraw'`,
@@ -334,13 +331,6 @@ router.get(
          ORDER BY id DESC LIMIT 50`,
         { id }
       );
-      const deposits = await query(
-        `SELECT id, amount, note, balance_after AS balanceAfter, created_at AS createdAt
-         FROM wallet_ledger WHERE user_id = :id AND type = 'deposit'
-         ORDER BY id DESC LIMIT 50`,
-        { id }
-      );
-
       const lastActiveAt =
         lastActiveRows[0]?.lastActiveAt || user.createdAt;
 
@@ -357,14 +347,15 @@ router.get(
           bidCount: Number(bidAgg?.bidCount || 0),
           totalWins: formatMoney(winAgg?.totalWins),
           totalWithdraw: formatMoney(wdAgg?.totalWithdraw),
-          totalDeposit: formatMoney(depAgg?.totalDeposit),
+          totalDeposit: formatMoney(depositHistory.summary.total),
         },
         payments: payments.length
           ? payments
           : [...paymentFallback.bank, ...paymentFallback.upi],
         bids,
         wins,
-        deposits,
+        deposits: depositHistory.items,
+        depositSummary: depositHistory.summary,
       });
     } catch (err) {
       next(err);
