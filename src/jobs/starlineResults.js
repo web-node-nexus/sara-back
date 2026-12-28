@@ -18,6 +18,7 @@ const {
 const { notifyResultToAllPlayersAsync } = require('../services/pushNotifications');
 const { getAppSettings } = require('../services/appSettings');
 const { payoutFor } = require('../services/gameRates');
+const { heldSlotIds } = require('../services/slotResultHolds');
 const {
   panasForAnk,
   panaAnk,
@@ -328,15 +329,20 @@ async function declareSlot(slot, today, opts = {}) {
           `UPDATE wallets SET balance = :balance, version = version + 1 WHERE user_id = :userId`,
           { balance, userId: b.userId }
         );
+        await conn.execute(`UPDATE bids SET win_amount = :payout WHERE id = :id`, {
+          payout,
+          id: b.id,
+        });
         await conn.execute(
           `INSERT INTO wallet_ledger
-            (user_id, type, amount, balance_after, note, ref_type)
-           VALUES (:userId, 'win', :amount, :balanceAfter, :note, 'starline')`,
+            (user_id, type, amount, balance_after, note, ref_type, ref_id)
+           VALUES (:userId, 'win', :amount, :balanceAfter, :note, 'starline', :refId)`,
           {
             userId: b.userId,
             amount: payout,
             balanceAfter: balance,
             note: `Starline win · ${slot.name} · ${b.number}`,
+            refId: String(b.id),
           }
         );
       }
@@ -371,8 +377,10 @@ async function declareDueStarlineSlots(date, { isToday, nowM }) {
     `SELECT id, name, close_minutes AS closeMinutes
      FROM starline_slots WHERE is_active = 1`
   );
+  const held = await heldSlotIds(date);
 
   for (const slot of slots) {
+    if (held.has(String(slot.id))) continue;
     const closeM = parseCloseMinutes(slot.closeMinutes);
     if (
       !isSlotResultDue({

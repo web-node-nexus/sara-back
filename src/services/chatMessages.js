@@ -7,7 +7,16 @@ const EMOJI_PATTERN =
   /^(?:\p{Extended_Pictographic}|\p{Emoji_Component}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3)+$/u;
 const EMOJI_GLYPH = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u;
 
-/** Mirrors migrations 042/043/045 so a deploy without `migrate` cannot break chat. */
+async function indexExists(table, index) {
+  const rows = await query(
+    `SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND INDEX_NAME = :index`,
+    { table, index }
+  );
+  return Number(rows[0]?.n || 0) > 0;
+}
+
+/** Mirrors migrations 042/043/045/048 so a deploy without `migrate` cannot break chat. */
 async function applyChatFeatureSchema() {
   if (!(await columnExists('chat_messages', 'reply_to_id'))) {
     await query(
@@ -35,6 +44,33 @@ async function applyChatFeatureSchema() {
   );
   await ensureCallSchema();
   await ensureSupportWelcomeSchema();
+  await applyDeletionSchema();
+}
+
+async function applyDeletionSchema() {
+  if (!(await columnExists('chat_messages', 'deleted_at'))) {
+    await query(
+      `ALTER TABLE chat_messages
+         ADD COLUMN deleted_at DATETIME NULL,
+         ADD COLUMN deleted_by BIGINT UNSIGNED NULL`
+    );
+  }
+  if (!(await indexExists('chat_messages', 'idx_messages_kind_id'))) {
+    await query(`ALTER TABLE chat_messages ADD KEY idx_messages_kind_id (kind, id)`);
+  }
+  await query(
+    `CREATE TABLE IF NOT EXISTS chat_message_hidden (
+       user_id BIGINT UNSIGNED NOT NULL,
+       message_id BIGINT UNSIGNED NOT NULL,
+       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       PRIMARY KEY (user_id, message_id),
+       KEY idx_hidden_message (message_id),
+       CONSTRAINT fk_hidden_message FOREIGN KEY (message_id)
+         REFERENCES chat_messages(id) ON DELETE CASCADE,
+       CONSTRAINT fk_hidden_user FOREIGN KEY (user_id)
+         REFERENCES users(id) ON DELETE CASCADE
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+  );
 }
 
 const ensureChatFeatureSchema = memoizeSchema(applyChatFeatureSchema);
@@ -90,7 +126,7 @@ async function findReplyTarget(threadId, replyToId) {
   if (!replyToId) return null;
   const rows = await query(
     `SELECT id FROM chat_messages
-     WHERE id = :replyToId AND thread_id = :threadId
+     WHERE id = :replyToId AND thread_id = :threadId AND deleted_at IS NULL
      LIMIT 1`,
     { replyToId, threadId }
   );
@@ -99,7 +135,8 @@ async function findReplyTarget(threadId, replyToId) {
 
 async function findMessageThread(messageId) {
   const rows = await query(
-    `SELECT m.id, m.thread_id AS threadId, t.user_id AS threadUserId
+    `SELECT m.id, m.thread_id AS threadId, t.user_id AS threadUserId,
+            m.deleted_at AS deletedAt
      FROM chat_messages m
      JOIN chat_threads t ON t.id = m.thread_id
      WHERE m.id = :messageId

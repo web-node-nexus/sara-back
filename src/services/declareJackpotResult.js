@@ -7,6 +7,7 @@ const { upsertMarketDaily, isDeclaredResult } = require('./marketDaily');
 const { settleMarketBids } = require('./settleMarketBids');
 const { notifyResultToAllPlayersAsync } = require('./pushNotifications');
 const { todayStrIST } = require('../utils/istTime');
+const { releaseSlotHold } = require('./slotResultHolds');
 
 function minutesToSqlTime(mins) {
   const total = Math.max(0, Number(mins) || 0);
@@ -45,6 +46,7 @@ async function declareJackpotResult({ slotId, result, resultDate }) {
 
   const slot = slots[0];
   const date = resultDate || todayStrIST();
+  await releaseSlotHold(slot.id, date);
   const closeTime = minutesToSqlTime(slot.closeMinutes);
 
   const dailyOut = await upsertMarketDaily({

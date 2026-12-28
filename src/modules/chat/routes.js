@@ -22,6 +22,11 @@ const {
   updateSupportWelcome,
   insertWelcomeIfFirstMessage,
 } = require('../../services/supportWelcome');
+const {
+  DELETED_TEXT,
+  canDeleteForEveryone,
+  deleteChatMessage,
+} = require('../../services/chatDeletion');
 
 const router = express.Router();
 
@@ -30,22 +35,46 @@ function canAccessThread(threadUserId, user) {
   return Number(threadUserId) === Number(user.id);
 }
 
-function shapeMessage(row, reactions) {
+function shapeMessage(row, reactions, viewerId) {
   const {
     replyId,
     replySender,
     replyText,
     replyAttachmentKind,
     replyAttachmentName,
+    replyDeletedAt,
     callId,
     callOutcome,
     callDurationSec,
     isAuto,
+    deletedAt,
     ...message
   } = row;
+  const deleted = !!deletedAt;
+  if (deleted) {
+    return {
+      ...message,
+      text: '',
+      attachmentKind: null,
+      attachmentName: null,
+      attachmentUri: null,
+      attachmentDurationMs: null,
+      auto: !!isAuto,
+      deleted: true,
+      canDeleteForEveryone: false,
+      call: null,
+      replyTo: null,
+      reactions: [],
+    };
+  }
   return {
     ...message,
     auto: !!isAuto,
+    deleted: false,
+    canDeleteForEveryone: canDeleteForEveryone(
+      { kind: message.kind, senderId: message.senderId, deletedAt },
+      viewerId
+    ),
     call:
       message.kind === 'call'
         ? {
@@ -58,9 +87,10 @@ function shapeMessage(row, reactions) {
       ? {
           id: replyId,
           sender: replySender,
-          text: replyText || '',
-          attachmentKind: replyAttachmentKind || null,
-          attachmentName: replyAttachmentName || null,
+          text: replyDeletedAt ? DELETED_TEXT : replyText || '',
+          attachmentKind: replyDeletedAt ? null : replyAttachmentKind || null,
+          attachmentName: replyDeletedAt ? null : replyAttachmentName || null,
+          deleted: !!replyDeletedAt,
         }
       : null,
     reactions: reactions || [],
@@ -361,7 +391,9 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
               m.attachment_uri AS attachmentUri,
               m.attachment_duration_ms AS attachmentDurationMs,
               m.status, m.created_at AS createdAt, m.is_auto AS isAuto,
+              m.deleted_at AS deletedAt,
               r.id AS replyId,
+              r.deleted_at AS replyDeletedAt,
               r.sender_role AS replySender,
               LEFT(r.text, 300) AS replyText,
               r.attachment_kind AS replyAttachmentKind,
@@ -370,9 +402,13 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
        LEFT JOIN chat_messages r ON r.id = m.reply_to_id
        WHERE m.thread_id = :threadId
          AND (:cursor IS NULL OR m.id < :cursor)
+         AND NOT EXISTS (
+           SELECT 1 FROM chat_message_hidden h
+           WHERE h.user_id = :viewerId AND h.message_id = m.id
+         )
        ORDER BY m.id DESC
        LIMIT ${limit}`,
-      { threadId, cursor }
+      { threadId, cursor, viewerId: req.user.id }
     );
 
     const reactions = await reactionsByMessage(
@@ -380,7 +416,7 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
       req.user.id
     );
     const items = rows
-      .map((row) => shapeMessage(row, reactions.get(Number(row.id))))
+      .map((row) => shapeMessage(row, reactions.get(Number(row.id)), req.user.id))
       .reverse();
 
     res.json({
@@ -684,6 +720,13 @@ router.post(
       if (!canAccessThread(message.threadUserId, req.user)) {
         return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
       }
+      if (message.deletedAt) {
+        return res.status(409).json({
+          ok: false,
+          error: 'MESSAGE_DELETED',
+          message: 'This message was deleted.',
+        });
+      }
       if (req.user.role === 'player' && (await isUserSupportBlocked(req.user.id))) {
         return res.status(403).json({
           ok: false,
@@ -698,6 +741,32 @@ router.post(
         emoji,
       });
       res.json({ ok: true, messageId, reactions });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Delete for everyone (own messages only) or hide for the caller. */
+router.post(
+  '/messages/:messageId/delete',
+  requireAuth,
+  rejectIfPlayerSupportOff,
+  async (req, res, next) => {
+    try {
+      const messageId = Number(req.params.messageId);
+      if (!Number.isInteger(messageId) || messageId <= 0) {
+        return res.status(400).json({ ok: false, error: 'INVALID_MESSAGE' });
+      }
+      const body = z
+        .object({ scope: z.enum(['me', 'everyone']) })
+        .parse(req.body || {});
+      const result = await deleteChatMessage({
+        messageId,
+        scope: body.scope,
+        user: req.user,
+      });
+      res.json({ ok: true, ...result });
     } catch (err) {
       next(err);
     }

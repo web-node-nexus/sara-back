@@ -6,6 +6,7 @@ const { todayStrIST, nowSecondsIST, nowMinutesIST } = require('../../utils/istTi
 const { declareSlot, isDummyStarlineResult } = require('../../jobs/starlineResults');
 const { isChartPana, panaAnk } = require('../../data/starlinePanas');
 const { parseCloseMinutes, isSlotResultDue } = require('../../utils/slotTime');
+const { releaseSlotHold } = require('../../services/slotResultHolds');
 
 function panaFromResult(result) {
   const m = String(result || '').trim().match(/^(\d{3})\s*[-–]\s*\d$/);
@@ -188,6 +189,7 @@ router.post(
       }
 
       const today = body.resultDate || todayStrIST();
+      await releaseSlotHold(slots[0].id, today);
       const out = await declareSlot(slots[0], today, {
         openDigit:
           body.openDigit != null

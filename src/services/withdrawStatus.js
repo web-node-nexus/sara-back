@@ -8,12 +8,23 @@
  *   Pending  -> Rejected  amount refunded to the wallet
  *   Rejected -> Pending   amount held from the wallet again
  *   Rejected -> Approved  amount held again and marked paid manually
- * Gateway payouts that already succeeded (or are in flight) cannot be changed.
+ *   Processing -> Approved  stuck gateway payout settled by hand (marked paid)
+ *   Processing -> Rejected  stuck gateway payout refunded to the wallet
+ * Gateway payouts that already succeeded cannot be changed. A processing payout
+ * is re-checked with the gateway first so a paid transfer is never refunded.
  */
 const { query, withTransaction } = require('../config/db');
 const cache = require('../config/redis');
+const { config } = require('../config/env');
+const { checkPayoutStatus } = require('../modules/payments/imb');
 const { memoizeSchema } = require('./schemaUtils');
-const { httpError, lockWithdraw, refundInTx } = require('./withdrawals');
+const {
+  httpError,
+  lockWithdraw,
+  refundInTx,
+  markPayoutPaid,
+  failPayout,
+} = require('./withdrawals');
 const { notifyWithdrawEventAsync } = require('./withdrawNotifications');
 
 const STATUS_VIEWS = ['pending', 'approved', 'rejected'];
@@ -59,7 +70,6 @@ function isGatewayPayout(wr) {
 /** Whether the admin may still change this request's status. */
 function isStatusEditable(wr) {
   const view = statusView(wr.status);
-  if (view === 'processing') return false;
   if (view === 'approved' && isGatewayPayout(wr)) return false;
   return true;
 }
@@ -106,6 +116,35 @@ async function lastLedgerId(conn, userId) {
 }
 
 /**
+ * Ask the gateway about a processing payout before the admin overrides it.
+ * Returns 'paid' | 'failed' | null (unknown / still in flight / check failed).
+ */
+async function settleFromGateway(id) {
+  const rows = await query(
+    `SELECT status, client_ref_id AS clientRef FROM withdraw_requests WHERE id = :id LIMIT 1`,
+    { id }
+  );
+  const wr = rows[0];
+  if (!wr || wr.status !== 'processing' || !wr.clientRef || config.imb.mock) return null;
+  let checked = null;
+  try {
+    checked = await checkPayoutStatus(wr.clientRef);
+  } catch (err) {
+    console.warn(`[withdraw-status] #${id} gateway check failed:`, err.message || err);
+    return null;
+  }
+  if (checked?.paid) {
+    await markPayoutPaid(id, null);
+    return 'paid';
+  }
+  if (checked?.failed) {
+    await failPayout(id, checked.status);
+    return 'failed';
+  }
+  return null;
+}
+
+/**
  * @param {{ id: number, status: 'pending'|'approved'|'rejected', reason?: string, actorId: number }} input
  */
 async function changeWithdrawStatus({ id, status, reason, actorId }) {
@@ -115,12 +154,35 @@ async function changeWithdrawStatus({ id, status, reason, actorId }) {
   await ensureWithdrawStatusSchema();
   const remark = String(reason || '').trim().slice(0, 255) || null;
 
+  const gateway = await settleFromGateway(id);
+  if (gateway === 'paid') {
+    if (status === 'rejected') {
+      throw httpError(
+        409,
+        'GATEWAY_PAID',
+        'The gateway has already sent this payout, so it was marked as paid and cannot be rejected.'
+      );
+    }
+    if (status === 'approved') {
+      const rows = await query(`SELECT user_id AS userId FROM withdraw_requests WHERE id = :id`, { id });
+      return { id: Number(id), userId: Number(rows[0]?.userId), from: 'processing', status, viaGateway: true };
+    }
+  }
+  if (gateway === 'failed' && status === 'rejected') {
+    const rows = await query(`SELECT user_id AS userId FROM withdraw_requests WHERE id = :id`, { id });
+    return { id: Number(id), userId: Number(rows[0]?.userId), from: 'processing', status, viaGateway: true };
+  }
+
   const out = await withTransaction(async (conn) => {
     const wr = await lockWithdraw(conn, id);
     if (!wr) throw httpError(404, 'NOT_FOUND', 'Withdrawal request not found');
     const from = statusView(wr.status);
-    if (from === 'processing') {
-      throw httpError(409, 'PAYOUT_IN_PROGRESS', 'The gateway payout is still in progress');
+    if (from === 'processing' && status === 'pending') {
+      throw httpError(
+        400,
+        'PAYOUT_IN_PROGRESS',
+        'A gateway payout is in progress. Mark it Approved (paid) or Rejected (refund).'
+      );
     }
     if (from === 'approved' && isGatewayPayout(wr)) {
       throw httpError(
@@ -154,7 +216,12 @@ async function changeWithdrawStatus({ id, status, reason, actorId }) {
         );
       }
       await conn.execute(
-        status === 'approved'
+        status === 'approved' && from === 'processing'
+          ? `UPDATE withdraw_requests
+             SET status = 'paid', payout_status = 'Manual',
+                 admin_remark = COALESCE(?, admin_remark)
+             WHERE id = ?`
+          : status === 'approved'
           ? `UPDATE withdraw_requests
              SET status = 'paid', payout_status = 'Manual', client_ref_id = NULL,
                  payout_txn_id = NULL, admin_remark = COALESCE(?, admin_remark)

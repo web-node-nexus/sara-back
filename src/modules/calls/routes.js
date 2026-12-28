@@ -2,7 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const { v4: uuidv4 } = require('uuid');
 const { query } = require('../../config/db');
-const { requireAuth } = require('../../middleware/auth');
+const { requireAuth, requireRole } = require('../../middleware/auth');
+const { listCallHistory } = require('../../services/callHistory');
 const {
   getFirebaseAdmin,
   sendCallPush,
@@ -243,6 +244,29 @@ router.get('/pending', requireAuth, async (req, res, next) => {
  * Player → claimed/assigned provider (or any active provider).
  * Provider → thread's player.
  */
+/** Support call log (staff only), newest first. */
+router.get('/history', requireAuth, requireRole('provider', 'admin'), async (req, res, next) => {
+  try {
+    const q = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(100).default(40),
+        cursor: z.coerce.number().int().positive().optional(),
+        filter: z.enum(['all', 'missed']).default('all'),
+        search: z.string().trim().max(60).optional(),
+      })
+      .parse(req.query || {});
+    const page = await listCallHistory({
+      limit: q.limit,
+      cursor: q.cursor ?? null,
+      filter: q.filter,
+      search: q.search || '',
+    });
+    res.json({ ok: true, ...page });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/', requireAuth, async (req, res, next) => {
   try {
     await ensureCallSignalingSchema();

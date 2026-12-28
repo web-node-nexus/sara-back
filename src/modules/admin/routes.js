@@ -14,11 +14,8 @@ const {
   rejectWithdraw,
   approveWithGateway,
 } = require('../../services/withdrawals');
-const {
-  changeWithdrawStatus,
-  isStatusEditable,
-  statusView,
-} = require('../../services/withdrawStatus');
+const { changeWithdrawStatus } = require('../../services/withdrawStatus');
+const { listAdminWithdraws } = require('../../services/adminWithdrawList');
 const { sendWithdrawNotice } = require('../../services/withdrawNotifications');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
@@ -374,73 +371,19 @@ router.get(
   requireRole('admin', 'provider'),
   async (req, res, next) => {
     try {
-      const allowed = ['pending', 'processing', 'approved', 'paid', 'rejected'];
-      const status = String(req.query.status || 'pending');
-      const statuses =
-        status === 'all'
-          ? allowed
-          : status === 'open'
-            ? ['pending', 'processing']
-            : [status];
-      const safe = statuses.filter((s) => allowed.includes(s));
-      if (!safe.length) {
-        return res.status(400).json({ ok: false, error: 'BAD_STATUS' });
-      }
-      const named = {};
-      const keys = safe.map((s, i) => {
-        const k = `s${i}`;
-        named[k] = s;
-        return `:${k}`;
+      const q = z
+        .object({
+          status: z.string().trim().max(20).optional(),
+          date: z.string().trim().max(10).optional(),
+          q: z.string().trim().max(60).optional(),
+        })
+        .parse(req.query);
+      const out = await listAdminWithdraws({
+        status: q.status || 'pending',
+        date: q.date || '',
+        q: q.q || '',
       });
-      let where = `w.status IN (${keys.join(',')})`;
-      const q = String(req.query.q || '').trim();
-      if (q) {
-        named.q = `%${q}%`;
-        where += ` AND (u.name LIKE :q OR u.phone LIKE :q)`;
-      }
-      const date = String(req.query.date || '').trim();
-      if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        const from = new Date(`${date}T00:00:00+05:30`);
-        named.from = from;
-        named.to = new Date(from.getTime() + 24 * 60 * 60 * 1000);
-        where += ` AND w.created_at >= :from AND w.created_at < :to`;
-      }
-      const rows = await query(
-        `SELECT w.id, w.user_id AS userId, w.amount, w.status, w.note,
-                w.admin_remark AS adminRemark,
-                w.upi_id AS upiId, w.account_name AS accountName,
-                w.account_number AS accountNumber, w.ifsc, w.bank_name AS bankName,
-                w.client_ref_id AS clientRefId, w.payout_txn_id AS payoutTxnId,
-                w.payout_status AS payoutStatus,
-                w.created_at AS createdAt, u.name AS userName, u.phone,
-                wal.balance AS walletBalance
-         FROM withdraw_requests w
-         JOIN users u ON u.id = w.user_id
-         LEFT JOIN wallets wal ON wal.user_id = w.user_id
-         WHERE ${where}
-         ORDER BY w.id DESC
-         LIMIT 200`,
-        named
-      );
-      const items = rows.map((row) => {
-        const upiId = row.upiId || null;
-        return {
-          ...row,
-          amount: Number(row.amount),
-          walletBalance: Number(row.walletBalance || 0),
-          payoutType: upiId ? 'upi' : 'bank',
-          upiApp: upiId ? row.bankName || 'UPI' : null,
-          mode: row.clientRefId
-            ? 'auto'
-            : row.payoutStatus === 'Manual'
-              ? 'manual'
-              : null,
-          statusView: statusView(row.status),
-          statusEditable: isStatusEditable(row),
-        };
-      });
-      const totalAmount = items.reduce((sum, row) => sum + row.amount, 0);
-      res.json({ ok: true, items, totalAmount });
+      res.json({ ok: true, ...out });
     } catch (err) {
       next(err);
     }

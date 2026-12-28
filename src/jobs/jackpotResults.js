@@ -9,6 +9,7 @@ const { todayStrIST, nowMinutesIST } = require('../utils/istTime');
 const { istDayBounds, toMysqlDatetime, shiftIstDate } = require('../utils/istDate');
 const { getAppSettings } = require('../services/appSettings');
 const { declareJackpotResult } = require('../services/declareJackpotResult');
+const { heldSlotIds } = require('../services/slotResultHolds');
 const {
   parseCloseMinutes,
   isSlotResultDue,
@@ -123,8 +124,10 @@ async function declareDueJackpotSlots(date, { isToday, nowM }) {
     `SELECT id, name, close_minutes AS closeMinutes
      FROM jackpot_slots WHERE is_active = 1`
   );
+  const held = await heldSlotIds(date);
 
   for (const slot of slots) {
+    if (held.has(String(slot.id))) continue;
     const closeM = parseCloseMinutes(slot.closeMinutes);
     if (
       !isSlotResultDue({

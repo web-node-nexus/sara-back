@@ -2,6 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
+const { reverseSlotResult } = require('../../services/slotResultReverse');
+const { todayStrIST } = require('../../utils/istTime');
 
 const router = express.Router();
 
@@ -173,6 +175,39 @@ router.patch(
         { id }
       );
       res.json({ ok: true, kind, slot: mapRow(updated[0]) });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Bid reverse: take back wins, reopen bids and clear the slot result for a day */
+router.post(
+  '/:kind/:id/reverse-result',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const kind = parseKind(req.params.kind);
+      if (!kind) {
+        return res.status(400).json({ ok: false, error: 'INVALID_KIND' });
+      }
+      const id = z.string().trim().min(3).max(64).parse(req.params.id);
+      const body = z
+        .object({
+          date: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/)
+            .optional(),
+        })
+        .parse(req.body || {});
+      const out = await reverseSlotResult({
+        kind,
+        slotId: id,
+        resultDate: body.date || todayStrIST(),
+        actorId: req.user.id,
+      });
+      res.json(out);
     } catch (err) {
       next(err);
     }
