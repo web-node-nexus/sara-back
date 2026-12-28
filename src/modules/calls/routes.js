@@ -10,6 +10,7 @@ const {
 } = require('../../services/pushNotifications');
 const { getAppSettings, supportPublicConfig } = require('../../services/appSettings');
 const { getIceServers } = require('../../services/iceServers');
+const { agoraCredentials, isAgoraConfigured } = require('../../services/agoraToken');
 const {
   isUserSupportBlocked,
   ensureSupportBlocksTable,
@@ -53,6 +54,7 @@ function callStatusPayload(call) {
     calleeId: call.calleeId,
     callerName: call.callerName,
     threadId: call.threadId,
+    media: call.media || 'webrtc',
     createdAt: call.createdAt,
     ringTimeoutMs: RING_TIMEOUT_MS,
     ringRemainingMs: ringRemainingMs(call),
@@ -144,7 +146,7 @@ async function loadCallForUser(callId, userId) {
     `SELECT call_id AS callId, status, caller_id AS callerId,
             callee_id AS calleeId, caller_name AS callerName,
             thread_id AS threadId, offer_sdp AS offerSdp, answer_sdp AS answerSdp,
-            end_reason AS endReason
+            end_reason AS endReason, media
      FROM call_invites WHERE call_id = :callId LIMIT 1`,
     { callId }
   );
@@ -273,8 +275,17 @@ router.post('/', requireAuth, async (req, res, next) => {
     const body = z
       .object({
         threadId: z.number().int().positive(),
+        media: z.enum(['agora', 'webrtc']).optional(),
       })
       .parse(req.body);
+    const media = body.media === 'agora' ? 'agora' : null;
+    if (media === 'agora' && !isAgoraConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        error: 'CALLS_UNAVAILABLE',
+        message: 'Voice calling is not set up on the server yet.',
+      });
+    }
 
     const threads = await query(
       `SELECT id, user_id, provider_id, claimed_provider_id
@@ -377,15 +388,16 @@ router.post('/', requireAuth, async (req, res, next) => {
     // Durable invite for API polling (primary ring path)
     await query(
       `INSERT INTO call_invites
-         (call_id, thread_id, caller_id, callee_id, caller_name, status)
+         (call_id, thread_id, caller_id, callee_id, caller_name, status, media)
        VALUES
-         (:callId, :threadId, :callerId, :calleeId, :callerName, 'ringing')`,
+         (:callId, :threadId, :callerId, :calleeId, :callerName, 'ringing', :media)`,
       {
         callId,
         threadId: thread.id,
         callerId,
         calleeId,
         callerName: invite.callerName,
+        media,
       }
     );
 
@@ -436,7 +448,9 @@ router.post('/', requireAuth, async (req, res, next) => {
       peerName: callee.name,
       peerRole: callee.role,
       ringTimeoutMs: RING_TIMEOUT_MS,
-      iceServers: await getIceServers(),
+      media: media || 'webrtc',
+      agora: media === 'agora' ? agoraCredentials({ callId, uid: callerId }) : undefined,
+      iceServers: media === 'agora' ? [] : await getIceServers(),
       databaseURL:
         process.env.FIREBASE_DATABASE_URL ||
         `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.firebaseio.com`,
@@ -580,6 +594,43 @@ router.post('/:callId/status', requireAuth, async (req, res, next) => {
   }
 });
 
+/**
+ * Agora voice credentials for one participant. Also used to renew the token
+ * mid-call. A call placed by an older WebRTC-only build cannot be joined here,
+ * so it is ended with `update_required` instead of ringing on forever.
+ */
+router.get('/:callId/agora', requireAuth, async (req, res, next) => {
+  try {
+    const call = await participantCall(req, res);
+    if (!call) return;
+    if (call.status === 'ended' || call.status === 'rejected') {
+      return res.status(410).json({
+        ok: false,
+        error: 'CALL_ENDED',
+        message: 'This call has already ended.',
+        ...callStatusPayload(call),
+      });
+    }
+    if (call.media !== 'agora') {
+      await finishCall(call.callId, { reason: 'update_required', byUserId: req.user.id });
+      return res.status(409).json({
+        ok: false,
+        error: 'UPDATE_REQUIRED',
+        message: 'The other person is on an old version of the app. Ask them to update it.',
+      });
+    }
+    const peerUid =
+      Number(call.callerId) === Number(req.user.id) ? call.calleeId : call.callerId;
+    res.json({
+      ok: true,
+      ...agoraCredentials({ callId: call.callId, uid: req.user.id }),
+      peerUid: Number(peerUid),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:callId/config', requireAuth, async (req, res, next) => {
   try {
     const loaded = await loadCallForUser(String(req.params.callId || ''), req.user.id);
@@ -588,6 +639,10 @@ router.get('/:callId/config', requireAuth, async (req, res, next) => {
     }
     if (loaded.error === 403) {
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    if (loaded.row.media === 'agora') {
+      // Only WebRTC-only builds ask for ICE servers; they cannot join an Agora call.
+      await finishCall(loaded.row.callId, { reason: 'update_required', byUserId: req.user.id });
     }
     res.json({
       ok: true,

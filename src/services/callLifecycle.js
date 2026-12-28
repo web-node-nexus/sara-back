@@ -56,7 +56,7 @@ async function loadCall(callId) {
   const rows = await query(
     `SELECT call_id AS callId, thread_id AS threadId, status,
             caller_id AS callerId, callee_id AS calleeId,
-            caller_name AS callerName, end_reason AS endReason,
+            caller_name AS callerName, end_reason AS endReason, media,
             connected_at AS connectedAt, logged_at AS loggedAt,
             created_at AS createdAt,
             TIMESTAMPDIFF(SECOND, created_at, NOW()) AS ageSec,
@@ -82,6 +82,9 @@ function resolveTermination(call, { reason, byUserId }) {
   if (reason === 'timeout') {
     if (call.status !== 'ringing') return null;
     return { status: 'ended', outcome: 'missed', endReason: 'no_answer' };
+  }
+  if (reason === 'update_required') {
+    return { status: 'ended', outcome: 'missed', endReason: 'update_required' };
   }
   if (call.status === 'ringing' && (reason === 'rejected' || isCallee)) {
     return { status: 'rejected', outcome: 'declined', endReason: 'declined' };
@@ -192,7 +195,7 @@ async function runSideEffects(call, decision) {
  * Move a call into its terminal state exactly once, then log it to chat and
  * stop the callee's ringing UI.
  *
- * reason: 'timeout' | 'hangup' | 'rejected'
+ * reason: 'timeout' | 'hangup' | 'rejected' | 'update_required'
  */
 async function finishCall(callId, { reason, byUserId = null }) {
   for (let attempt = 0; attempt < FINISH_ATTEMPTS; attempt += 1) {

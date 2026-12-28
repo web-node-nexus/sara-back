@@ -70,6 +70,11 @@ const config = {
   redisUrl: process.env.REDIS_URL || '',
   publicBaseUrl: process.env.PUBLIC_BASE_URL || 'http://127.0.0.1:4000',
   scrapeUrl: process.env.SCRAPE_URL || '',
+  agora: {
+    appId: (process.env.AGORA_APP_ID || '').trim(),
+    appCertificate: (process.env.AGORA_APP_CERTIFICATE || '').trim(),
+    tokenTtlSec: Number(process.env.AGORA_TOKEN_TTL_SEC || 3600),
+  },
   firebase: {
     projectId: process.env.FIREBASE_PROJECT_ID || '',
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL || '',

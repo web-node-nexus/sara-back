@@ -23,6 +23,9 @@ async function applyCallSchema() {
          ADD UNIQUE KEY uq_messages_call_id (call_id)`
     );
   }
+  if (!(await columnExists('call_invites', 'media'))) {
+    await query(`ALTER TABLE call_invites ADD COLUMN media VARCHAR(12) NULL`);
+  }
   if (!(await columnExists('device_tokens', 'call_ui'))) {
     await query(
       `ALTER TABLE device_tokens ADD COLUMN call_ui TINYINT(1) NOT NULL DEFAULT 0`
