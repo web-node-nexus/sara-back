@@ -3,8 +3,10 @@
  */
 const { query } = require('../config/db');
 const { sendToTokenList } = require('./pushNotifications');
+const { ensureNotificationsEnabledColumn } = require('./userNotificationPrefs');
 
 async function activeAdminTokens(excludeUserId) {
+  await ensureNotificationsEnabledColumn();
   const rows = await query(
     `SELECT DISTINCT dt.token
      FROM device_tokens dt
@@ -12,6 +14,7 @@ async function activeAdminTokens(excludeUserId) {
      WHERE dt.is_active = 1
        AND u.role = 'admin'
        AND u.status = 'active'
+       AND COALESCE(u.notifications_enabled, 1) = 1
        AND (:exclude IS NULL OR u.id <> :exclude)`,
     { exclude: excludeUserId ? Number(excludeUserId) : null }
   );

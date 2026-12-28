@@ -7,21 +7,19 @@ const {
   markAllNotificationsRead,
   countUnread,
 } = require('../../services/notificationService');
-const {
-  userNotificationsEnabled,
-  setUserNotificationsEnabled,
-} = require('../../services/userNotificationPrefs');
+const { setUserNotificationsEnabled } = require('../../services/userNotificationPrefs');
+const { alertStateFor } = require('../../services/notificationAccess');
 
 const router = express.Router();
 
 router.get(
   '/preferences',
   requireAuth,
-  requireRole('player'),
+  requireRole('player', 'provider', 'admin'),
   async (req, res, next) => {
     try {
-      const enabled = await userNotificationsEnabled(req.user.id);
-      res.json({ ok: true, enabled });
+      const alerts = await alertStateFor(req.user.id, req.get('x-device-id'));
+      res.json({ ok: true, enabled: alerts.enabled, alerts });
     } catch (err) {
       next(err);
     }
@@ -31,7 +29,7 @@ router.get(
 router.patch(
   '/preferences',
   requireAuth,
-  requireRole('player'),
+  requireRole('player', 'provider', 'admin'),
   async (req, res, next) => {
     try {
       const body = z.object({ enabled: z.boolean() }).parse(req.body);

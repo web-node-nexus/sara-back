@@ -37,8 +37,8 @@ function userMessage(event, wr, name) {
   switch (event) {
     case 'requested':
       return {
-        title: 'Withdrawal request received',
-        message: `Dear ${name}, your withdrawal request of ${amount} is pending approval.`,
+        title: 'Withdraw request placed successfully',
+        message: `Dear ${name}, your withdrawal of ${amount} is placed. Please wait 10-45 minutes, your amount will be credited.`,
       };
     case 'processing':
       return {

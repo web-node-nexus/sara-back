@@ -473,6 +473,7 @@ router.post(
           title: 'Amount added',
           body: `Admin added ${rupee(amt)} to your account. New balance: ${rupee(out.balance)}`,
           activity: 'balance_credit',
+          kind: 'deposit',
           extra: { amount: amt, balance: out.balance, direction: 'credit' },
         });
       } else {
@@ -480,6 +481,7 @@ router.post(
           title: 'Amount deducted',
           body: `Admin deducted ${rupee(amt)} from your account. New balance: ${rupee(out.balance)}`,
           activity: 'balance_debit',
+          kind: 'withdraw',
           extra: { amount: amt, balance: out.balance, direction: 'debit' },
         });
       }

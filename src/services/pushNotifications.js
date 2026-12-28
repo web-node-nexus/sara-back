@@ -11,10 +11,8 @@ const { config } = require('../config/env');
 const { query } = require('../config/db');
 const { isKindEnabled } = require('./notificationSettings');
 const { ensureCallSchema } = require('./callSchema');
-const {
-  userNotificationsEnabled,
-  ensureNotificationsEnabledColumn,
-} = require('./userNotificationPrefs');
+const { ensureNotificationsEnabledColumn } = require('./userNotificationPrefs');
+const { canNotify, canRing } = require('./notificationAccess');
 
 let firebaseAdmin = null;
 let initAttempted = false;
@@ -150,11 +148,8 @@ async function sendToUser({
   androidPriority = 'high',
   kind = 'admin',
 }) {
-  if (!(await isKindEnabled(kind))) {
+  if (!(await canNotify(recipientUserId, kind))) {
     return { sent: 0, skipped: 'disabled' };
-  }
-  if (kind !== 'call' && !(await userNotificationsEnabled(recipientUserId))) {
-    return { sent: 0, skipped: 'user_disabled' };
   }
   const admin = getFirebaseAdmin();
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
@@ -287,7 +282,7 @@ async function sendCallPush({
   ringTimeoutMs = 45 * 1000,
   declineToken,
 }) {
-  if (!(await isKindEnabled('call'))) {
+  if (!(await canRing(recipientUserId))) {
     return { sent: 0, skipped: 'disabled' };
   }
   const admin = getFirebaseAdmin();
@@ -343,11 +338,10 @@ async function sendCallEndedPush({
   callId,
   threadId,
   callerName,
-  missed,
+  missed: missedInput,
 }) {
-  if (!(await isKindEnabled('call'))) {
-    return { sent: 0, skipped: 'disabled' };
-  }
+  // Always stop a ringing screen; only report "missed" to people who may be rung.
+  const missed = !!missedInput && (await canRing(recipientUserId));
   const admin = getFirebaseAdmin();
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
 
@@ -387,13 +381,15 @@ async function sendCallEndedPush({
 }
 
 /**
- * Admin did something on a player account — always notify that user.
+ * Admin did something on a player account. `kind` ties money movements to the
+ * admin Deposit / Withdraw toggles; account changes use 'admin' (always on).
  */
 async function sendAdminActivityPush({
   recipientUserId,
   title,
   body,
   activity,
+  kind = 'admin',
   extra = {},
 }) {
   return sendToUser({
@@ -401,7 +397,7 @@ async function sendAdminActivityPush({
     title: title || 'Account update',
     body: body || 'Your account was updated by admin',
     channelId: 'account',
-    kind: 'admin',
+    kind,
     data: {
       type: 'admin_activity',
       activity: activity || 'update',

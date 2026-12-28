@@ -64,6 +64,7 @@ async function addFundByStaff({ userId, amount, note, actorId, allowDuplicate = 
     title: 'Amount added',
     body: `${inr(out.amount)} has been added to your wallet. New balance: ${inr(out.balance)}`,
     activity: 'balance_credit',
+    kind: 'deposit',
     extra: { amount: out.amount, balance: out.balance, direction: 'credit' },
   });
   alertAdmins({

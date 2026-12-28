@@ -15,6 +15,13 @@ const {
 } = require('../../services/supportBlocks');
 const { ensureCallSchema } = require('../../services/callSchema');
 const {
+  canRing,
+  loadRecipient,
+  recipientAllows,
+  isPrimaryDevice,
+} = require('../../services/notificationAccess');
+const { ensureNotificationsEnabledColumn } = require('../../services/userNotificationPrefs');
+const {
   RING_TIMEOUT_MS,
   RING_TIMEOUT_SEC,
   signDeclineToken,
@@ -190,6 +197,18 @@ router.get('/pending', requireAuth, async (req, res, next) => {
     await ensureSupportBlocksTable();
     await ensureCallSignalingSchema();
     void pruneStaleIncoming(req.user.id);
+    const me = await loadRecipient(req.user.id);
+    const primaryDevice = isPrimaryDevice(me, req.get('x-device-id'));
+    const ringEnabled = await recipientAllows(me, 'call');
+    if (!primaryDevice || !ringEnabled) {
+      return res.json({
+        ok: true,
+        items: [],
+        ringTimeoutMs: RING_TIMEOUT_MS,
+        primaryDevice,
+        ringEnabled,
+      });
+    }
     const rows = await query(
       `SELECT call_id AS callId, thread_id AS threadId,
               caller_id AS callerId, callee_id AS calleeId,
@@ -207,7 +226,13 @@ router.get('/pending', requireAuth, async (req, res, next) => {
       ...row,
       ringRemainingMs: ringRemainingMs({ status: row.status, ageSec }),
     }));
-    res.json({ ok: true, items, ringTimeoutMs: RING_TIMEOUT_MS });
+    res.json({
+      ok: true,
+      items,
+      ringTimeoutMs: RING_TIMEOUT_MS,
+      primaryDevice,
+      ringEnabled,
+    });
   } catch (err) {
     next(err);
   }
@@ -263,12 +288,15 @@ router.post('/', requireAuth, async (req, res, next) => {
       if (thread.user_id !== req.user.id) {
         return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
       }
-      calleeId =
-        thread.claimed_provider_id || thread.provider_id || null;
+      // Providers who switched notifications off must not ring.
+      const preferred = thread.claimed_provider_id || thread.provider_id || null;
+      calleeId = preferred && (await canRing(preferred)) ? preferred : null;
       if (!calleeId) {
+        await ensureNotificationsEnabledColumn();
         const providers = await query(
           `SELECT id FROM users
            WHERE role = 'provider' AND status = 'active'
+             AND COALESCE(notifications_enabled, 1) = 1
            ORDER BY id ASC LIMIT 1`
         );
         calleeId = providers[0]?.id || null;
@@ -277,11 +305,18 @@ router.post('/', requireAuth, async (req, res, next) => {
         return res.status(400).json({
           ok: false,
           error: 'NO_PROVIDER',
-          message: 'No provider is available',
+          message: 'Support is not available for calls right now. Please send a message.',
         });
       }
     } else if (isProvider) {
       calleeId = thread.user_id;
+      if (!(await canRing(calleeId))) {
+        return res.status(409).json({
+          ok: false,
+          error: 'CALLS_OFF',
+          message: 'Calls to users are turned off by admin.',
+        });
+      }
     } else {
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
