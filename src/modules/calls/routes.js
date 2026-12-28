@@ -34,6 +34,7 @@ const {
   markAccepted,
   markConnected,
   refreshCall,
+  touchParticipant,
 } = require('../../services/callLifecycle');
 
 const router = express.Router();
@@ -548,6 +549,7 @@ router.get('/:callId/status', requireAuth, async (req, res, next) => {
   try {
     const call = await participantCall(req, res);
     if (!call) return;
+    await touchParticipant(call, req.user.id).catch(() => null);
     const current = await refreshCall(call.callId);
     res.json({ ok: true, ...callStatusPayload(current || call) });
   } catch (err) {
@@ -565,6 +567,7 @@ router.post('/:callId/status', requireAuth, async (req, res, next) => {
       .parse(req.body);
     const call = await participantCall(req, res);
     if (!call) return;
+    await touchParticipant(call, req.user.id).catch(() => null);
     const isCallee = Number(call.calleeId) === Number(req.user.id);
 
     let current = call;
@@ -619,6 +622,7 @@ router.get('/:callId/agora', requireAuth, async (req, res, next) => {
         message: 'The other person is on an old version of the app. Ask them to update it.',
       });
     }
+    await touchParticipant(call, req.user.id).catch(() => null);
     const peerUid =
       Number(call.callerId) === Number(req.user.id) ? call.calleeId : call.callerId;
     res.json({
@@ -666,6 +670,7 @@ router.get('/:callId/signal', requireAuth, async (req, res, next) => {
     if (loaded.error === 403) {
       return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
     }
+    await touchParticipant(loaded.row, req.user.id).catch(() => null);
     const ice = await query(
       `SELECT id, uid, candidate, sdp_mid AS sdpMid, sdp_mline_index AS sdpMLineIndex
        FROM call_ice_candidates

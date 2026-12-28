@@ -12,6 +12,8 @@ const RING_TIMEOUT_SEC = 45;
 const RING_TIMEOUT_MS = RING_TIMEOUT_SEC * 1000;
 /** Ringing rows older than this predate the lifecycle job; close them silently. */
 const STALE_RING_SEC = 10 * 60;
+/** Apps poll every 1–2 s during a call; this much silence means that side is gone. */
+const PARTICIPANT_GONE_SEC = 45;
 const EXPIRY_INTERVAL_MS = 5 * 1000;
 const FINISH_ATTEMPTS = 3;
 
@@ -231,7 +233,7 @@ async function finishCall(callId, { reason, byUserId = null }) {
 async function markAccepted(callId, calleeId) {
   await ensureCallSchema();
   await query(
-    `UPDATE call_invites SET status = 'accepted'
+    `UPDATE call_invites SET status = 'accepted', callee_seen_at = NOW()
      WHERE call_id = :callId AND callee_id = :calleeId
        AND status = 'ringing' AND logged_at IS NULL
        AND created_at > NOW() - INTERVAL ${RING_TIMEOUT_SEC} SECOND`,
@@ -250,6 +252,24 @@ async function markConnected(callId) {
     { callId }
   );
   return loadCall(callId);
+}
+
+/** A participant's app checked in; throttled so polling doesn't write every second. */
+async function touchParticipant(call, userId) {
+  if (!call || call.loggedAt) return;
+  const column =
+    Number(userId) === Number(call.callerId)
+      ? 'caller_seen_at'
+      : Number(userId) === Number(call.calleeId)
+        ? 'callee_seen_at'
+        : null;
+  if (!column) return;
+  await query(
+    `UPDATE call_invites SET ${column} = NOW()
+     WHERE call_id = :callId AND logged_at IS NULL
+       AND (${column} IS NULL OR ${column} < NOW() - INTERVAL 3 SECOND)`,
+    { callId: call.callId }
+  );
 }
 
 /** Lazily expire a single call when a client polls it. */
@@ -281,6 +301,30 @@ async function expireRingingCalls() {
     await finishCall(row.callId, { reason: 'timeout' }).catch((err) =>
       console.error(`[call] expire ${row.callId}:`, err.message)
     );
+  }
+  return rows.length + (await endAbandonedCalls());
+}
+
+/**
+ * One side hung up without reaching the server (app killed, network lost):
+ * end the call so the other side's screen closes too.
+ */
+async function endAbandonedCalls() {
+  const rows = await query(
+    `SELECT call_id AS callId, caller_id AS callerId, callee_id AS calleeId,
+            COALESCE(caller_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND AS callerGone
+     FROM call_invites
+     WHERE status IN ('accepted', 'connected') AND logged_at IS NULL
+       AND (COALESCE(caller_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND
+         OR COALESCE(callee_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND)
+     ORDER BY created_at ASC
+     LIMIT 50`
+  );
+  for (const row of rows) {
+    await finishCall(row.callId, {
+      reason: 'hangup',
+      byUserId: Number(row.callerGone) ? row.callerId : row.calleeId,
+    }).catch((err) => console.error(`[call] abandon ${row.callId}:`, err.message));
   }
   return rows.length;
 }
@@ -315,6 +359,8 @@ module.exports = {
   markAccepted,
   markConnected,
   refreshCall,
+  touchParticipant,
   expireRingingCalls,
+  endAbandonedCalls,
   startCallExpiryJob,
 };

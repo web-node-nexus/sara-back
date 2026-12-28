@@ -26,6 +26,13 @@ async function applyCallSchema() {
   if (!(await columnExists('call_invites', 'media'))) {
     await query(`ALTER TABLE call_invites ADD COLUMN media VARCHAR(12) NULL`);
   }
+  if (!(await columnExists('call_invites', 'caller_seen_at'))) {
+    await query(
+      `ALTER TABLE call_invites
+         ADD COLUMN caller_seen_at DATETIME NULL,
+         ADD COLUMN callee_seen_at DATETIME NULL`
+    );
+  }
   if (!(await columnExists('device_tokens', 'call_ui'))) {
     await query(
       `ALTER TABLE device_tokens ADD COLUMN call_ui TINYINT(1) NOT NULL DEFAULT 0`
