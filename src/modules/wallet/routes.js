@@ -65,10 +65,32 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
              AND (l.ref_type = 'bid_update' OR l.note LIKE 'Bid update #%')
            )`;
 
+    // A request held again after a rejection has several withdraw rows; only the
+    // latest one carries the live status, earlier ones were refunded.
+    const withdrawStatusSql =
+      kind === 'withdraw'
+        ? `, CASE WHEN lw.lastId IS NOT NULL AND l.id < lw.lastId THEN 'refunded'
+                  ELSE wr.status END AS withdrawStatus,
+             wr.admin_remark AS withdrawReason`
+        : '';
+    const withdrawJoinSql =
+      kind === 'withdraw'
+        ? `LEFT JOIN withdraw_requests wr
+             ON l.ref_type = 'withdraw_request' AND wr.id = l.ref_id AND wr.user_id = l.user_id
+           LEFT JOIN (
+             SELECT ref_id, MAX(id) AS lastId
+             FROM wallet_ledger
+             WHERE user_id = :userId AND type = 'withdraw' AND ref_type = 'withdraw_request'
+             GROUP BY ref_id
+           ) lw ON lw.ref_id = l.ref_id AND l.ref_type = 'withdraw_request'`
+        : '';
+
     const rows = await query(
       `SELECT l.id, l.type, l.amount, l.balance_after AS balanceAfter, l.note,
               l.ref_type AS refType, l.ref_id AS refId, l.created_at AS createdAt
+              ${withdrawStatusSql}
        FROM wallet_ledger l
+       ${withdrawJoinSql}
        WHERE l.user_id = :userId
          AND (:cursor IS NULL OR l.id < :cursor)
          ${kindSql}

@@ -26,9 +26,11 @@ function methodLabel(wr) {
   return String(wr.upi_id || '').trim() ? 'UPI' : 'Bank';
 }
 
+/** Chip remarks arrive in CAPS ("WRONG DETAILS"); typed reasons stay as written. */
 function readableRemark(remark) {
   const text = String(remark || '').trim();
   if (!text) return '';
+  if (text !== text.toUpperCase()) return text;
   return text.charAt(0).toUpperCase() + text.slice(1).toLowerCase();
 }
 
@@ -58,10 +60,18 @@ function userMessage(event, wr, name) {
       return {
         title: 'Withdrawal rejected',
         message: `Dear ${name}, your withdrawal request of ${amount} was rejected${
-          reason ? ` (${reason})` : ''
+          reason ? ` (Reason: ${reason})` : ''
         }. The amount has been refunded to your wallet.`,
       };
     }
+    case 'reopened':
+      return {
+        title: 'Withdrawal under review',
+        message:
+          wr.from === 'rejected'
+            ? `Dear ${name}, your withdrawal request of ${amount} is pending again. The amount is on hold from your wallet until it is processed.`
+            : `Dear ${name}, your withdrawal request of ${amount} is pending again and will be processed shortly.`,
+      };
     case 'failed':
       return {
         title: 'Withdrawal failed',
@@ -96,6 +106,11 @@ function adminMessage(event, wr, name) {
         title: 'Withdrawal rejected',
         message: `${amount} request of ${who} was rejected and refunded.`,
       };
+    case 'reopened':
+      return {
+        title: 'Withdrawal moved to pending',
+        message: `${amount} request of ${who} is pending again.`,
+      };
     case 'failed':
       return {
         title: 'Withdrawal payout failed',
@@ -117,8 +132,37 @@ async function loadContext(withdrawId) {
   return rows[0] || null;
 }
 
+const NOTICE_TITLES = {
+  pending: 'Withdrawal pending',
+  wrong_details: 'Withdrawal details incorrect',
+  reject: 'Withdrawal rejected',
+};
+
 /**
- * @param {'requested'|'processing'|'paid'|'rejected'|'failed'} event
+ * Free-text notice the admin writes from the withdrawal card (bell icon).
+ * Only informs the player; the request status is not changed.
+ */
+async function sendWithdrawNotice(withdrawId, { template, message }) {
+  const wr = await loadContext(withdrawId);
+  if (!wr) {
+    const err = new Error('Withdrawal request not found');
+    err.status = 404;
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+  const title = NOTICE_TITLES[template] || 'Withdrawal update';
+  const result = await notifySystemEvent({
+    userId: wr.user_id,
+    kind: 'withdraw',
+    title,
+    message,
+    data: { withdrawId: String(wr.id), status: wr.status, notice: template, amount: String(wr.amount) },
+  });
+  return { title, result };
+}
+
+/**
+ * @param {'requested'|'processing'|'paid'|'rejected'|'failed'|'reopened'} event
  * @param {number} withdrawId
  * @param {{ mode?: 'auto'|'manual', actorId?: number }} [opts]
  */
@@ -126,6 +170,7 @@ async function notifyWithdrawEvent(event, withdrawId, opts = {}) {
   const wr = await loadContext(withdrawId);
   if (!wr) return;
   wr.mode = opts.mode || (wr.client_ref_id ? 'auto' : 'manual');
+  wr.from = opts.from || null;
   const name = wr.user_name || 'User';
   const data = {
     withdrawId: String(wr.id),
@@ -167,4 +212,4 @@ function notifyWithdrawEventAsync(event, withdrawId, opts) {
   );
 }
 
-module.exports = { notifyWithdrawEvent, notifyWithdrawEventAsync };
+module.exports = { notifyWithdrawEvent, notifyWithdrawEventAsync, sendWithdrawNotice };

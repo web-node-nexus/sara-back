@@ -220,7 +220,15 @@ function describeRow(r, ctx) {
     );
   } else if (ledgerType === 'withdraw') {
     const rejected = String(wr?.status || '').toLowerCase() === 'rejected';
-    title = rejected ? 'Request Reject' : 'Withdraw Request';
+    const note = String(r.note || '').toLowerCase();
+    const reheld = note.includes('reopened') || note.includes('approved again');
+    title = reheld
+      ? note.includes('approved again')
+        ? 'Withdraw Approved Again'
+        : 'Withdraw Reopened'
+      : rejected
+        ? 'Request Reject'
+        : 'Withdraw Request';
     badge = 'WITHDRAW';
     badgeTone = 'withdraw';
     const method = wr?.upiId ? 'UPI' : wr?.accountNumber ? 'Bank' : 'UPI';
@@ -235,7 +243,11 @@ function describeRow(r, ctx) {
       if (wr.ifsc) details.push({ label: 'IFSC', value: wr.ifsc });
     }
     details.push({ label: 'Status', value: withdrawStatusLabel(wr?.status) });
-    details.push({ label: 'Type', value: wr?.clientRefId ? 'Auto' : 'Manual' });
+    if (rejected && wr?.adminRemark) details.push({ label: 'Reason', value: wr.adminRemark });
+    details.push({
+      label: 'Type',
+      value: wr?.clientRefId && String(wr.payoutStatus || '').toLowerCase() !== 'manual' ? 'Auto' : 'Manual',
+    });
   } else if (ledgerType === 'win') {
     title = 'Win Credit';
     badge = 'WIN';
@@ -263,6 +275,7 @@ function describeRow(r, ctx) {
     badgeTone = 'add';
     tab = 'Add';
     details.push({ label: 'Amount', value: rs(amt) });
+    if (wr?.adminRemark) details.push({ label: 'Reason', value: wr.adminRemark });
     details.push({ label: 'Status', value: 'Refunded' });
     details.push({ label: 'Type', value: 'Manual' });
   } else {
@@ -342,7 +355,7 @@ async function loadPlayerStatement(user, opts = {}) {
     loadStaffNames(rows),
     loadAddMoneyEdits(rows),
     query(
-      `SELECT id, amount, status, note, upi_id AS upiId,
+      `SELECT id, amount, status, note, admin_remark AS adminRemark, upi_id AS upiId,
               account_name AS accountName, account_number AS accountNumber,
               ifsc, bank_name AS bankName, payout_status AS payoutStatus,
               client_ref_id AS clientRefId, created_at AS createdAt

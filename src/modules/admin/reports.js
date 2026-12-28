@@ -1488,7 +1488,9 @@ router.get(
       const rows = await query(
         `SELECT w.id, w.user_id AS userId, u.name, u.phone, w.amount,
                 w.note, w.upi_id AS upiId, w.account_name AS accountName,
-                w.bank_name AS bankName, w.created_at AS createdAt
+                w.account_number AS accountNumber, w.ifsc,
+                w.bank_name AS bankName, w.admin_remark AS reason,
+                w.created_at AS createdAt
          FROM withdraw_requests w
          JOIN users u ON u.id = w.user_id
          WHERE w.status = 'rejected'
@@ -1508,8 +1510,11 @@ router.get(
         phone: row.phone || '',
         amount: money(row.amount),
         note: row.note || '',
+        reason: row.reason || null,
         upiId: row.upiId || null,
         accountName: row.accountName || null,
+        accountNumber: row.accountNumber || null,
+        ifsc: row.ifsc || null,
         bankName: row.bankName || null,
         createdAt: row.createdAt,
       }));

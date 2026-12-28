@@ -75,14 +75,17 @@ async function markManualPaid(id, actorId) {
   return { status: 'paid' };
 }
 
-async function rejectWithdraw(id, actorId) {
+async function rejectWithdraw(id, actorId, reason) {
+  const remark = String(reason || '').trim().slice(0, 255) || null;
   const out = await withTransaction(async (conn) => {
     const wr = await lockWithdraw(conn, id);
     assertPending(wr);
     const balance = await refundInTx(conn, wr, 'Withdraw rejected — refund');
     await conn.execute(
-      `UPDATE withdraw_requests SET status = 'rejected' WHERE id = ?`,
-      [id]
+      `UPDATE withdraw_requests
+       SET status = 'rejected', admin_remark = COALESCE(?, admin_remark)
+       WHERE id = ?`,
+      [remark, id]
     );
     return { balance, userId: wr.user_id };
   });
@@ -223,6 +226,9 @@ function startWithdrawReconcileJob() {
 }
 
 module.exports = {
+  httpError,
+  lockWithdraw,
+  refundInTx,
   markManualPaid,
   rejectWithdraw,
   approveWithGateway,

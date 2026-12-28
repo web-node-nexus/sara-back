@@ -14,6 +14,12 @@ const {
   rejectWithdraw,
   approveWithGateway,
 } = require('../../services/withdrawals');
+const {
+  changeWithdrawStatus,
+  isStatusEditable,
+  statusView,
+} = require('../../services/withdrawStatus');
+const { sendWithdrawNotice } = require('../../services/withdrawNotifications');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
 const { STATEMENT_TYPES, loadPlayerStatement } = require('../../services/playerStatement');
@@ -429,6 +435,8 @@ router.get(
             : row.payoutStatus === 'Manual'
               ? 'manual'
               : null,
+          statusView: statusView(row.status),
+          statusEditable: isStatusEditable(row),
         };
       });
       const totalAmount = items.reduce((sum, row) => sum + row.amount, 0);
@@ -466,7 +474,10 @@ router.post(
     try {
       const id = Number(req.params.id);
       const body = z
-        .object({ decision: z.enum(['approved', 'rejected', 'manual']) })
+        .object({
+          decision: z.enum(['approved', 'rejected', 'manual']),
+          reason: z.string().trim().max(255).optional(),
+        })
         .parse(req.body);
 
       const actorId = req.user.id;
@@ -474,9 +485,68 @@ router.post(
         body.decision === 'manual'
           ? await markManualPaid(id, actorId)
           : body.decision === 'rejected'
-            ? await rejectWithdraw(id, actorId)
+            ? await rejectWithdraw(id, actorId, body.reason)
             : await approveWithGateway(id, actorId);
       res.json({ ok: true, ...out });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Change a decided withdrawal: Approved / Pending / Rejected (wallet kept in sync). */
+router.post(
+  '/withdraws/:id/status',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const body = z
+        .object({
+          status: z.enum(['pending', 'approved', 'rejected']),
+          reason: z.string().trim().max(255).optional(),
+        })
+        .parse(req.body);
+      const out = await changeWithdrawStatus({
+        id,
+        status: body.status,
+        reason: body.reason,
+        actorId: req.user.id,
+      });
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Push a written notice about a withdrawal to the player (status unchanged). */
+router.post(
+  '/withdraws/:id/notify',
+  requireAuth,
+  requireRole('admin', 'provider'),
+  async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const body = z
+        .object({
+          template: z.enum(['pending', 'wrong_details', 'reject']),
+          message: z
+            .string()
+            .trim()
+            .min(1, 'Message cannot be empty')
+            .max(1000, 'Message is too long'),
+        })
+        .parse(req.body);
+      const out = await sendWithdrawNotice(id, body);
+      const sent = Number(out.result?.sent || 0);
+      res.json({
+        ok: true,
+        title: out.title,
+        sent,
+        skipped: out.result?.skipped || null,
+      });
     } catch (err) {
       next(err);
     }

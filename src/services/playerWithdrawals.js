@@ -1,9 +1,10 @@
 /**
  * Player withdrawal history for the admin profile.
- * Auto = sent through the payment gateway, Manually = paid by admin from bank,
- * Pending = waiting for an admin decision.
+ * Auto = sent through the payment gateway, Manually = paid by admin from bank
+ * (requests still waiting for a decision are listed here too).
  */
 const { query } = require('../config/db');
+const { isStatusEditable, statusView } = require('./withdrawStatus');
 
 const HISTORY_LIMIT = 100;
 
@@ -12,8 +13,10 @@ function money(n) {
 }
 
 function channelOf(row) {
-  if (row.status === 'pending') return 'pending';
-  return row.clientRefId ? 'auto' : 'manually';
+  if (row.status === 'pending') return 'manually';
+  return row.clientRefId && String(row.payoutStatus || '').toLowerCase() !== 'manual'
+    ? 'auto'
+    : 'manually';
 }
 
 function outcomeOf(row, channel) {
@@ -37,8 +40,10 @@ function destinationOf(row) {
 async function loadPlayerWithdrawals(userId) {
   const [totals] = await query(
     `SELECT
-       COALESCE(SUM(CASE WHEN status = 'paid' AND client_ref_id IS NOT NULL THEN amount END), 0) AS auto,
-       COALESCE(SUM(CASE WHEN status = 'paid' AND client_ref_id IS NULL THEN amount END), 0) AS manually,
+       COALESCE(SUM(CASE WHEN status = 'paid' AND client_ref_id IS NOT NULL
+                         AND COALESCE(payout_status, '') <> 'Manual' THEN amount END), 0) AS auto,
+       COALESCE(SUM(CASE WHEN status = 'paid' AND (client_ref_id IS NULL
+                         OR payout_status = 'Manual') THEN amount END), 0) AS manually,
        COALESCE(SUM(CASE WHEN status = 'pending' THEN amount END), 0) AS pending
      FROM withdraw_requests
      WHERE user_id = :userId`,
@@ -72,6 +77,8 @@ async function loadPlayerWithdrawals(userId) {
       accountName: row.accountName || null,
       ifsc: row.ifsc || null,
       remark: row.adminRemark || null,
+      statusView: statusView(row.status),
+      statusEditable: isStatusEditable(row),
       createdAt: row.createdAt,
     };
   });

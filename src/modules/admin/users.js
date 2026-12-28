@@ -94,7 +94,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
          (SELECT COALESCE(SUM(amount), 0)
             FROM wallet_ledger WHERE type = 'deposit') AS totalRecharge,
          (SELECT COALESCE(SUM(amount), 0)
-            FROM wallet_ledger WHERE type = 'withdraw') AS totalWithdrawal`
+            FROM withdraw_requests WHERE status IN ('approved', 'paid')) AS totalWithdrawal`
     );
 
     const rows = await query(
