@@ -17,6 +17,7 @@ const {
   withdrawPublicConfig,
 } = require('../../services/appSettings');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const { notifyWithdrawEventAsync } = require('../../services/withdrawNotifications');
 const {
   dedupePaymentRows,
   pruneDuplicatePayments,
@@ -430,6 +431,7 @@ router.post('/withdraw', requireAuth, requireRole('player'), async (req, res, ne
     });
 
     await cache.del(`wallet:${req.user.id}`);
+    notifyWithdrawEventAsync('requested', out.withdrawId);
     res.status(201).json({
       ok: true,
       ...out,

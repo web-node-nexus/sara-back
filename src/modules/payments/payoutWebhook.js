@@ -1,7 +1,7 @@
 const express = require('express');
-const { query, withTransaction } = require('../../config/db');
-const cache = require('../../config/redis');
+const { query } = require('../../config/db');
 const { checkPayoutStatus } = require('./imb');
+const { markPayoutPaid, failPayout } = require('../../services/withdrawals');
 
 const router = express.Router();
 
@@ -21,27 +21,6 @@ function parseBody(req) {
     for (const [k, v] of params.entries()) obj[k] = v;
     return obj;
   }
-}
-
-async function refundWithdraw(conn, wr, note) {
-  const [wallets] = await conn.execute(
-    `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
-    [wr.user_id]
-  );
-  if (!wallets[0]) return null;
-  const balance = Number(wallets[0].balance) + Number(wr.amount);
-  await conn.execute(
-    `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
-    [balance, wr.user_id]
-  );
-  await conn.execute(
-    `INSERT INTO wallet_ledger
-      (user_id, type, amount, balance_after, note, ref_type, ref_id)
-     VALUES (?, 'adjust', ?, ?, ?, 'withdraw_request', ?)`,
-    [wr.user_id, wr.amount, balance, note, String(wr.id)]
-  );
-  await cache.del(`wallet:${wr.user_id}`);
-  return balance;
 }
 
 router.post(
@@ -84,55 +63,25 @@ router.post(
         return res.status(200).json({ ok: true, already: wr.status });
       }
 
-      // Prefer CheckStatus when we have a ref
-      let paid = statusRaw === 'success';
-      let failed =
-        statusRaw === 'fail' ||
-        statusRaw === 'failed' ||
-        statusRaw === 'reversed';
+      // The webhook is unsigned: only the gateway's CheckStatus may trigger a
+      // refund. If CheckStatus is unreachable, the reconcile job retries later.
+      let paid = false;
+      let failed = false;
       try {
         const checked = await checkPayoutStatus(wr.client_ref_id || clientRef);
-        if (checked.paid) paid = true;
-        if (checked.failed) failed = true;
+        paid = checked.paid;
+        failed = checked.failed;
       } catch {
-        /* use webhook status */
+        paid = statusRaw === 'success';
       }
 
       if (paid) {
-        await query(
-          `UPDATE withdraw_requests
-           SET status = 'paid',
-               payout_status = 'Success',
-               payout_txn_id = COALESCE(:txn, payout_txn_id)
-           WHERE id = :id`,
-          {
-            id: wr.id,
-            txn: data.txn_id || data.utr_no || null,
-          }
-        );
+        await markPayoutPaid(wr.id, data.txn_id || data.utr_no || null);
         return res.status(200).json({ ok: true, status: 'paid' });
       }
 
       if (failed) {
-        await withTransaction(async (conn) => {
-          const [locked] = await conn.execute(
-            `SELECT * FROM withdraw_requests WHERE id = ? FOR UPDATE`,
-            [wr.id]
-          );
-          const row = locked[0];
-          if (!row || row.status === 'paid' || row.status === 'rejected') return;
-          await refundWithdraw(
-            conn,
-            row,
-            'Withdraw payout failed — refund'
-          );
-          await conn.execute(
-            `UPDATE withdraw_requests
-             SET status = 'rejected', payout_status = ?
-             WHERE id = ?`,
-            [String(data.status || 'Fail'), wr.id]
-          );
-        });
+        await failPayout(wr.id, String(data.status || 'Fail'));
         return res.status(200).json({ ok: true, status: 'rejected' });
       }
 

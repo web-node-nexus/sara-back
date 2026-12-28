@@ -12,6 +12,7 @@ const {
   upsertPaymentMethod,
 } = require('../../utils/paymentMethods');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
+const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
 
 const router = express.Router();
 
@@ -242,12 +243,10 @@ router.get(
          FROM wallet_ledger WHERE user_id = :id AND type = 'win'`,
         { id }
       );
-      const depositHistory = await loadPlayerDeposits(id);
-      const [wdAgg] = await query(
-        `SELECT COALESCE(SUM(amount), 0) AS totalWithdraw
-         FROM wallet_ledger WHERE user_id = :id AND type = 'withdraw'`,
-        { id }
-      );
+      const [depositHistory, withdrawHistory] = await Promise.all([
+        loadPlayerDeposits(id),
+        loadPlayerWithdrawals(id),
+      ]);
 
       const lastActiveRows = await query(
         `SELECT MAX(ts) AS lastActiveAt FROM (
@@ -346,7 +345,7 @@ router.get(
           totalBids: formatMoney(bidAgg?.totalBids),
           bidCount: Number(bidAgg?.bidCount || 0),
           totalWins: formatMoney(winAgg?.totalWins),
-          totalWithdraw: formatMoney(wdAgg?.totalWithdraw),
+          totalWithdraw: formatMoney(withdrawHistory.summary.paidTotal),
           totalDeposit: formatMoney(depositHistory.summary.total),
         },
         payments: payments.length
@@ -356,6 +355,8 @@ router.get(
         wins,
         deposits: depositHistory.items,
         depositSummary: depositHistory.summary,
+        withdrawals: withdrawHistory.items,
+        withdrawSummary: withdrawHistory.summary,
       });
     } catch (err) {
       next(err);

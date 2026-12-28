@@ -1,18 +1,19 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
-const { query, withTransaction } = require('../../config/db');
+const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
-const cache = require('../../config/redis');
-const { notifySystemEventAsync } = require('../../services/notificationService');
 const {
   getSupportBlock,
   blockSupportUser,
   unblockSupportUser,
   blockedUserIdSet,
 } = require('../../services/supportBlocks');
-const { createPayout } = require('../payments/imb');
-const { config } = require('../../config/env');
+const {
+  markManualPaid,
+  rejectWithdraw,
+  approveWithGateway,
+} = require('../../services/withdrawals');
 
 const router = express.Router();
 
@@ -328,6 +329,11 @@ router.get(
           walletBalance: Number(row.walletBalance || 0),
           payoutType: upiId ? 'upi' : 'bank',
           upiApp: upiId ? row.bankName || 'UPI' : null,
+          mode: row.clientRefId
+            ? 'auto'
+            : row.payoutStatus === 'Manual'
+              ? 'manual'
+              : null,
         };
       });
       const totalAmount = items.reduce((sum, row) => sum + row.amount, 0);
@@ -368,197 +374,14 @@ router.post(
         .object({ decision: z.enum(['approved', 'rejected', 'manual']) })
         .parse(req.body);
 
-      if (body.decision === 'manual') {
-        const out = await withTransaction(async (conn) => {
-          const [rows] = await conn.execute(
-            `SELECT * FROM withdraw_requests WHERE id = ? FOR UPDATE`,
-            [id]
-          );
-          const wr = rows[0];
-          if (!wr || wr.status !== 'pending') {
-            const err = new Error('Not found or already decided');
-            err.status = 404;
-            throw err;
-          }
-          await conn.execute(
-            `UPDATE withdraw_requests
-             SET status = 'paid', payout_status = 'Manual'
-             WHERE id = ?`,
-            [id]
-          );
-          return { userId: wr.user_id, amount: wr.amount };
-        });
-        const users = await query(
-          `SELECT name FROM users WHERE id = :id LIMIT 1`,
-          { id: out.userId }
-        );
-        const userName = users[0]?.name || 'User';
-        notifySystemEventAsync({
-          userId: out.userId,
-          kind: 'withdraw',
-          title: 'Withdrawal Approved',
-          message: `Dear ${userName}, Your withdrawal request of Rs.${Number(out.amount).toLocaleString('en-IN')} has been accepted.`,
-        });
-        return res.json({ ok: true, status: 'paid' });
-      }
-
-      if (body.decision === 'rejected') {
-        const out = await withTransaction(async (conn) => {
-          const [rows] = await conn.execute(
-            `SELECT * FROM withdraw_requests WHERE id = ? FOR UPDATE`,
-            [id]
-          );
-          const wr = rows[0];
-          if (!wr || !['pending', 'processing'].includes(wr.status)) {
-            const err = new Error('Not found or already decided');
-            err.status = 404;
-            throw err;
-          }
-          if (wr.status === 'processing') {
-            const err = new Error('Payout already in progress');
-            err.status = 409;
-            err.code = 'PAYOUT_IN_PROGRESS';
-            throw err;
-          }
-          const [wallets] = await conn.execute(
-            `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
-            [wr.user_id]
-          );
-          const balance = Number(wallets[0].balance) + Number(wr.amount);
-          await conn.execute(
-            `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
-            [balance, wr.user_id]
-          );
-          await conn.execute(
-            `INSERT INTO wallet_ledger
-              (user_id, type, amount, balance_after, note, ref_type, ref_id)
-             VALUES (?, 'adjust', ?, ?, 'Withdraw rejected — refund', 'withdraw_request', ?)`,
-            [wr.user_id, wr.amount, balance, String(id)]
-          );
-          await conn.execute(
-            `UPDATE withdraw_requests SET status = 'rejected' WHERE id = ?`,
-            [id]
-          );
-          await cache.del(`wallet:${wr.user_id}`);
-          return {
-            status: 'rejected',
-            balance,
-            userId: wr.user_id,
-            amount: wr.amount,
-          };
-        });
-        const users = await query(
-          `SELECT name FROM users WHERE id = :id LIMIT 1`,
-          { id: out.userId }
-        );
-        const userName = users[0]?.name || 'User';
-        notifySystemEventAsync({
-          userId: out.userId,
-          kind: 'withdraw',
-          title: 'Withdrawal Rejected',
-          message: `Dear ${userName}, Your withdrawal request of Rs.${Number(out.amount).toLocaleString('en-IN')} has been rejected. Amount refunded to wallet.`,
-        });
-        return res.json({ ok: true, status: out.status, balance: out.balance });
-      }
-
-      // Approve → initiate IMB payout
-      const locked = await withTransaction(async (conn) => {
-        const [rows] = await conn.execute(
-          `SELECT * FROM withdraw_requests WHERE id = ? FOR UPDATE`,
-          [id]
-        );
-        const wr = rows[0];
-        if (!wr || wr.status !== 'pending') {
-          const err = new Error('Not found or already decided');
-          err.status = 404;
-          throw err;
-        }
-        const clientRef = `WD${id}_${Date.now()}`;
-        await conn.execute(
-          `UPDATE withdraw_requests
-           SET status = 'processing', client_ref_id = ?, payout_status = 'Initiated'
-           WHERE id = ?`,
-          [clientRef, id]
-        );
-        return { ...wr, client_ref_id: clientRef };
-      });
-
-      try {
-        const payout = await createPayout({
-          amount: locked.amount,
-          clientRef: locked.client_ref_id,
-          accountNumber: locked.account_number,
-          ifsc: locked.ifsc,
-          accountName:
-            locked.account_name ||
-            locked.upi_id ||
-            `user-${locked.user_id}`,
-          bankName: locked.bank_name,
-          upiId: locked.upi_id,
-          tag: `SARA567 WD${id}`,
-        });
-
-        const finalStatus =
-          config.imb.mock || Number(payout.responseCode) === 112
-            ? 'paid'
-            : 'processing';
-
-        await query(
-          `UPDATE withdraw_requests
-           SET status = :status,
-               payout_txn_id = :txn,
-               payout_status = :pst
-           WHERE id = :id`,
-          {
-            status: finalStatus,
-            txn: payout.txnId,
-            pst: payout.status || 'Initiated',
-            id,
-          }
-        );
-
-        res.json({
-          ok: true,
-          status: finalStatus,
-          payoutTxnId: payout.txnId,
-          clientRefId: locked.client_ref_id,
-        });
-      } catch (payoutErr) {
-        await withTransaction(async (conn) => {
-          const [rows] = await conn.execute(
-            `SELECT * FROM withdraw_requests WHERE id = ? FOR UPDATE`,
-            [id]
-          );
-          const wr = rows[0];
-          if (!wr || wr.status === 'paid' || wr.status === 'rejected') return;
-          const [wallets] = await conn.execute(
-            `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
-            [wr.user_id]
-          );
-          const balance = Number(wallets[0].balance) + Number(wr.amount);
-          await conn.execute(
-            `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
-            [balance, wr.user_id]
-          );
-          await conn.execute(
-            `INSERT INTO wallet_ledger
-              (user_id, type, amount, balance_after, note, ref_type, ref_id)
-             VALUES (?, 'adjust', ?, ?, 'Withdraw payout failed — refund', 'withdraw_request', ?)`,
-            [wr.user_id, wr.amount, balance, String(id)]
-          );
-          await conn.execute(
-            `UPDATE withdraw_requests
-             SET status = 'rejected', payout_status = ?
-             WHERE id = ?`,
-            [payoutErr.message || 'Fail', id]
-          );
-          await cache.del(`wallet:${wr.user_id}`);
-        });
-        const err = new Error(payoutErr.message || 'Payout failed');
-        err.status = 502;
-        err.code = 'IMB_PAYOUT_FAILED';
-        throw err;
-      }
+      const actorId = req.user.id;
+      const out =
+        body.decision === 'manual'
+          ? await markManualPaid(id, actorId)
+          : body.decision === 'rejected'
+            ? await rejectWithdraw(id, actorId)
+            : await approveWithGateway(id, actorId);
+      res.json({ ok: true, ...out });
     } catch (err) {
       next(err);
     }
