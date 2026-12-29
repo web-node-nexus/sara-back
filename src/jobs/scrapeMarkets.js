@@ -457,7 +457,12 @@ async function applyScrapedRows(rows) {
 
       const catchUpInsert =
         !scrapeBootstrapped && dailyOut?.action === 'insert';
-      if (dailyOut?.shouldNotify && dailyOut.result && !catchUpInsert) {
+      if (
+        dailyOut?.shouldNotify &&
+        dailyOut.result &&
+        !catchUpInsert &&
+        (market.source === 'admin' || market.source === 'seed')
+      ) {
         notified += 1;
         notifyResultToAllPlayersAsync({
           kind: detectResultKind({

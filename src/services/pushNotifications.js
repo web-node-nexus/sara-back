@@ -13,6 +13,7 @@ const { isKindEnabled } = require('./notificationSettings');
 const { ensureCallSchema } = require('./callSchema');
 const { ensureNotificationsEnabledColumn } = require('./userNotificationPrefs');
 const { canNotify, canRing } = require('./notificationAccess');
+const { isListedMarket } = require('../utils/listedMarkets');
 
 let firebaseAdmin = null;
 let initAttempted = false;
@@ -508,6 +509,21 @@ async function notifyResultToAllPlayers({
   if (!(await isKindEnabled(resolvedKind))) {
     console.warn(`[fcm] result push skipped — ${resolvedKind} notifications disabled`);
     return { sent: 0, skipped: 'disabled' };
+  }
+
+  // Main-market pushes only for listed admin/seed games.
+  // Starline / jackpot keep their own result alerts.
+  if (resolvedKind === 'market') {
+    const rows = await query(
+      `SELECT id, source FROM markets WHERE id = :id LIMIT 1`,
+      { id: String(marketId || '') }
+    );
+    if (!isListedMarket(rows[0])) {
+      console.warn(
+        `[fcm] result push skipped — ${marketName || marketId} is not a listed market`
+      );
+      return { sent: 0, skipped: 'unlisted_market' };
+    }
   }
   const name = String(marketName || marketId || 'Game').trim();
   const resultText = String(result || '').trim();

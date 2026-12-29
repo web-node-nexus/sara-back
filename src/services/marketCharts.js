@@ -4,6 +4,7 @@
  */
 const { query } = require('../config/db');
 const { parseMatkaResult } = require('../utils/matkaResult');
+const { isListedMarket } = require('../utils/listedMarkets');
 
 function httpError(status, code, message) {
   const err = new Error(message);
@@ -64,7 +65,9 @@ async function loadMainMarket(id) {
      FROM markets WHERE id = :id LIMIT 1`,
     { id }
   );
-  if (!rows[0]) throw httpError(404, 'NOT_FOUND', 'Market not found');
+  if (!rows[0] || !isListedMarket(rows[0])) {
+    throw httpError(404, 'NOT_FOUND', 'Market not found');
+  }
   return rows[0];
 }
 

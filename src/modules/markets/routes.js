@@ -8,6 +8,7 @@ const {
   istWeekdayKey,
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
+const { isListedMarket } = require('../../utils/listedMarkets');
 
 const router = express.Router();
 
@@ -163,6 +164,15 @@ router.get('/results', requireAuth, async (req, res, next) => {
 
 router.get('/:id/results', requireAuth, async (req, res, next) => {
   try {
+    const marketId = String(req.params.id);
+    const markets = await query(
+      `SELECT id, source FROM markets WHERE id = :id LIMIT 1`,
+      { id: marketId }
+    );
+    if (!isListedMarket(markets[0])) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+
     const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 400);
     const rows = await query(
       `SELECT md.market_id AS id, md.market_name AS name, md.result,
@@ -174,9 +184,9 @@ router.get('/:id/results', requireAuth, async (req, res, next) => {
        WHERE md.market_id = :id AND md.result_declared = 1
        ORDER BY md.result_date DESC
        LIMIT ${limit}`,
-      { id: req.params.id }
+      { id: marketId }
     );
-    res.json({ ok: true, marketId: req.params.id, items: rows });
+    res.json({ ok: true, marketId, items: rows });
   } catch (err) {
     next(err);
   }
