@@ -83,7 +83,7 @@ async function clearLiveMarketResults() {
       params
     );
   }
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
 }
 
 /** After an overnight market closes, drop yesterday's live result so today's play can start. */
@@ -117,7 +117,7 @@ async function clearFinishedOvernightLiveResults() {
      WHERE id IN (${placeholders})`,
     params
   );
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
 }
 
 /**
@@ -142,7 +142,7 @@ async function resetLiveMarketsIfDue({ scrape } = {}) {
       // that match yesterday's declared result and have no result today.
       await clearStaleLiveResults(gameDate);
       await markReset(gameDate);
-      await cache.del('markets:v2');
+      await cache.del('markets:v3');
       console.log(`[market-reset] Armed for game day ${gameDate} (first run)`);
       return { skipped: false, firstRun: true, gameDate };
     }
@@ -184,7 +184,7 @@ async function clearStaleLiveResults(gameDate = marketGameDateString()) {
          = REPLACE(REPLACE(prev.result, ' ', ''), '–', '-')`,
     { prev, gameDate }
   );
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
   return result;
 }
 

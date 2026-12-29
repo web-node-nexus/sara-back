@@ -123,7 +123,7 @@ function mapRow(r) {
 }
 
 async function bustCache() {
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
 }
 
 /** All markets (admin + scrape + seed) — Game On/Off. User market shows only play=ON. */
@@ -140,9 +140,7 @@ router.get(
          FROM markets
          WHERE id NOT LIKE 'starline-%'
            AND id NOT LIKE 'jackpot-%'
-         ORDER BY
-           CASE source WHEN 'admin' THEN 0 WHEN 'scrape' THEN 1 ELSE 2 END,
-           sort_order ASC, open_time ASC, name ASC`
+         ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
       res.json({ ok: true, items: rows.map(mapRow) });
     } catch (err) {
@@ -199,9 +197,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
               play_days AS playDays, result
        FROM markets
        WHERE (:q = '' OR name LIKE CONCAT('%', :q, '%') OR id LIKE CONCAT('%', :q, '%'))
-       ORDER BY
-         CASE source WHEN 'admin' THEN 0 WHEN 'scrape' THEN 1 ELSE 2 END,
-         sort_order ASC, name ASC
+       ORDER BY open_time IS NULL, open_time ASC, name ASC
        LIMIT 200`,
       { q }
     );

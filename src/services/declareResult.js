@@ -510,7 +510,7 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
     };
   });
 
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
 
   return {
     ok: true,

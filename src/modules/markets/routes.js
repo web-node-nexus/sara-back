@@ -62,7 +62,7 @@ function playsToday(playDays, dayKey) {
 router.get('/', requireAuth, async (req, res, next) => {
   try {
     const serverNowMs = Date.now();
-    const cached = await cache.get('markets:v2');
+    const cached = await cache.get('markets:v3');
     if (cached) {
       return res.json({ ok: true, items: cached, cached: true, serverNowMs });
     }
@@ -77,14 +77,7 @@ router.get('/', requireAuth, async (req, res, next) => {
        FROM markets
        WHERE is_active = 1
          AND source IN ('scrape', 'admin', 'seed')
-       ORDER BY
-         CASE source
-           WHEN 'admin' THEN 0
-           WHEN 'seed' THEN 1
-           ELSE 2
-         END,
-         sort_order ASC,
-         name ASC
+       ORDER BY open_time IS NULL, open_time ASC, name ASC
        LIMIT 150`
     );
 
@@ -126,7 +119,7 @@ router.get('/', requireAuth, async (req, res, next) => {
         };
       });
 
-    await cache.set('markets:v2', items, 90);
+    await cache.set('markets:v3', items, 90);
     res.json({ ok: true, items, serverNowMs });
   } catch (err) {
     next(err);
@@ -153,7 +146,8 @@ router.get('/results', requireAuth, async (req, res, next) => {
        FROM market_daily md
        LEFT JOIN markets m ON m.id = md.market_id
        WHERE ${where}
-       ORDER BY md.open_time IS NULL, md.open_time, md.market_name`,
+       ORDER BY COALESCE(md.open_time, m.open_time) IS NULL,
+                COALESCE(md.open_time, m.open_time), md.market_name`,
       params
     );
     res.json({ ok: true, date, items: rows });

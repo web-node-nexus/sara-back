@@ -410,7 +410,7 @@ async function scrapeAndStore() {
     }
   }
 
-  await cache.del('markets:v2');
+  await cache.del('markets:v3');
 
   console.log(
     `[scraper] Done — markets ${upserted}/${rows.length}, daily ${dailyUpserts} (${todayIst}) @ ${now}`

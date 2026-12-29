@@ -72,7 +72,7 @@ router.get(
          FROM markets m
          WHERE m.id NOT LIKE 'starline-%'
            AND m.id NOT LIKE 'jackpot-%'
-         ORDER BY m.open_time ASC, m.name ASC`
+         ORDER BY m.open_time IS NULL, m.open_time ASC, m.name ASC`
       );
       const dailyRows = await query(
         `SELECT market_id AS marketId, result, result_declared AS resultDeclared,
@@ -270,7 +270,7 @@ router.get(
         if (!matchedUsers.length) {
           const markets = await query(
             `SELECT id, name FROM markets WHERE is_active = 1
-             ORDER BY sort_order, name`
+             ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
             ok: true,
@@ -384,7 +384,7 @@ router.get(
 
       const markets = await query(
         `SELECT id, name FROM markets WHERE is_active = 1
-         ORDER BY sort_order, name`
+         ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       res.json({
@@ -463,7 +463,7 @@ router.get(
 
         if (!matchedUsers.length) {
           const markets = await query(
-            `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY sort_order, name`
+            `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
             ok: true,
@@ -602,7 +602,7 @@ router.get(
       );
 
       const markets = await query(
-        `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY sort_order, name`
+        `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       res.json({
@@ -658,7 +658,8 @@ router.get(
          FROM market_daily md
          LEFT JOIN markets m ON m.id = md.market_id
          WHERE ${where}
-         ORDER BY md.open_time IS NULL, md.open_time, md.market_name`,
+         ORDER BY COALESCE(md.open_time, m.open_time) IS NULL,
+                  COALESCE(md.open_time, m.open_time), md.market_name`,
         params
       );
       const items = rows.map((r) => ({
@@ -899,7 +900,7 @@ router.get(
         if (!matched.length) {
           const markets = await query(
             `SELECT id, name FROM markets WHERE is_active = 1
-             ORDER BY sort_order, name`
+             ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
             ok: true,
@@ -992,7 +993,7 @@ router.get(
 
       const markets = await query(
         `SELECT id, name FROM markets WHERE is_active = 1
-         ORDER BY sort_order, name`
+         ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       res.json({
@@ -1120,7 +1121,7 @@ router.get(
       const markets = await query(
         `SELECT id, name FROM markets
          WHERE id NOT LIKE 'starline-%' AND id NOT LIKE 'jackpot-%'
-         ORDER BY sort_order, name`
+         ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       res.json({
@@ -1797,7 +1798,7 @@ router.get(
         `SELECT id, name FROM markets
          WHERE id NOT LIKE 'starline-%'
            AND id NOT LIKE 'jackpot-%'
-         ORDER BY sort_order ASC, name ASC`
+         ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       const items = (rows || []).map((row) => ({
