@@ -174,7 +174,9 @@ router.get('/:id/results', requireAuth, async (req, res, next) => {
       return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
     }
 
-    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 400);
+    // Old apps request 400; charts need years of panel history.
+    const requested = Number(req.query.limit) || 0;
+    const limit = requested > 0 && requested < 400 ? requested : 5000;
     const rows = await listChartHistory(marketId, limit);
     res.json({ ok: true, marketId, items: rows });
   } catch (err) {

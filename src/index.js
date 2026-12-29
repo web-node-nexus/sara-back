@@ -3,6 +3,7 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const { config } = require('./config/env');
 const { createApp } = require('./app');
 const { startScrapeJob, scrapeAndStore } = require('./jobs/scrapeMarkets');
+const { startPanelChartJob } = require('./jobs/scrapePanelCharts');
 const { startMarketResetJob } = require('./jobs/resetMarkets');
 const { startStarlineJob } = require('./jobs/starlineResults');
 const { startJackpotJob } = require('./jobs/jackpotResults');
@@ -20,6 +21,7 @@ app.listen(config.port, () => {
   );
   startMarketResetJob(scrapeAndStore);
   startScrapeJob();
+  startPanelChartJob();
   startStarlineJob();
   startJackpotJob();
   startDepositReconcileJob();

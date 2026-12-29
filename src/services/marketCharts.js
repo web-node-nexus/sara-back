@@ -96,7 +96,7 @@ async function chartMarketIds(market) {
 async function listChartHistory(marketId, limit = 400, { allowUnlisted = false } = {}) {
   const market = await loadMainMarket(marketId, { allowUnlisted });
   const ids = await chartMarketIds(market);
-  const cap = Math.min(Math.max(Number(limit) || 400, 1), 800);
+  const cap = Math.min(Math.max(Number(limit) || 5000, 1), 5000);
   const placeholders = ids.map((_, i) => `:id${i}`).join(', ');
   const params = {};
   ids.forEach((id, i) => {
@@ -164,8 +164,8 @@ async function uploadMarketChart({ marketId, rows, text }) {
   if (!input.length) {
     throw httpError(400, 'EMPTY_CHART', 'Paste at least one date and result');
   }
-  if (input.length > 800) {
-    throw httpError(400, 'TOO_MANY_ROWS', 'Upload at most 800 chart rows at a time');
+  if (input.length > 5000) {
+    throw httpError(400, 'TOO_MANY_ROWS', 'Upload at most 5000 chart rows at a time');
   }
 
   let saved = 0;
@@ -199,7 +199,7 @@ async function copyMarketChart({ targetId, sourceId }) {
   if (target.id === source.id) {
     throw httpError(400, 'SAME_MARKET', 'Choose a different source market');
   }
-  const history = await listChartHistory(source.id, 800, { allowUnlisted: true });
+  const history = await listChartHistory(source.id, 5000, { allowUnlisted: true });
   const rows = history
     .filter((row) => row.result)
     .map((row) => ({ resultDate: row.resultDate, result: row.result }))
@@ -222,7 +222,7 @@ async function copyMarketChart({ targetId, sourceId }) {
   };
 }
 
-async function listMarketChart(marketId, limit = 400) {
+async function listMarketChart(marketId, limit = 5000) {
   const rows = await listChartHistory(marketId, limit);
   return rows.map((row) => ({
     resultDate: row.resultDate,
