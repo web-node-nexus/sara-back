@@ -131,7 +131,7 @@ async function bustCache() {
   await cache.del('markets:v3');
 }
 
-/** All markets (admin + scrape + seed) — Game On/Off. User market shows only play=ON. */
+/** Admin/seed markets — Game On/Off. User market shows only play=ON. */
 router.get(
   '/game-on-off',
   requireAuth,
@@ -145,6 +145,7 @@ router.get(
          FROM markets
          WHERE id NOT LIKE 'starline-%'
            AND id NOT LIKE 'jackpot-%'
+           AND source IN ('admin', 'seed')
          ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
       res.json({ ok: true, items: rows.map(mapRow) });
@@ -270,7 +271,7 @@ router.post(
   }
 );
 
-/** List all markets for admin (scrape + admin + seed) */
+/** List admin/seed markets. Scrape-only rows stay hidden. */
 router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -280,6 +281,11 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
               play_days AS playDays, result
        FROM markets
        WHERE (:q = '' OR name LIKE CONCAT('%', :q, '%') OR id LIKE CONCAT('%', :q, '%'))
+         AND (
+           id LIKE 'starline-%'
+           OR id LIKE 'jackpot-%'
+           OR source IN ('admin', 'seed')
+         )
        ORDER BY open_time IS NULL, open_time ASC, name ASC
        LIMIT 500`,
       { q }

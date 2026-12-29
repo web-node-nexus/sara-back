@@ -1,9 +1,9 @@
 /**
  * Market scraper job — https://dpbossss.com/
  *
- * - Inserts new markets from the website with source='scrape'
- * - Leaves admin-created markets as source='admin'
- * - Matches by name so the same market is never duplicated
+ * - Updates results only for markets admin/seed already added
+ * - Matches scraped names to those markets; unmatched website rows are skipped
+ * - Does not insert new markets from the scrape site
  * - First scrape of a game day inserts market_daily; later scrapes reuse that row
  * - When a real result appears, updates the same daily row and live market result
  * - Sends a result push only when a result is newly declared or changes
@@ -278,6 +278,19 @@ async function loadAppMarkets() {
             open_time AS openTime, close_time AS closeTime
      FROM markets
      WHERE id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'
+       AND source IN ('admin', 'seed')`
+  );
+}
+
+/** Hide leftover auto-scraped markets so only admin/seed rows stay playable. */
+async function deactivateUnlistedScrapeMarkets() {
+  await query(
+    `UPDATE markets
+     SET is_active = 0
+     WHERE source = 'scrape'
+       AND is_active = 1
+       AND id NOT LIKE 'starline-%'
        AND id NOT LIKE 'jackpot-%'`
   );
 }
@@ -380,35 +393,22 @@ async function applyScrapedRows(rows) {
   const todayIst = marketGameDateString();
   await ensureDeclareColumns();
   const appSettings = await getAppSettings();
-  let dbMarkets = await loadAppMarkets();
-  let byName = indexMarketsByName(dbMarkets);
+  await deactivateUnlistedScrapeMarkets();
+  const dbMarkets = await loadAppMarkets();
+  const byName = indexMarketsByName(dbMarkets);
   let matched = 0;
-  let inserted = 0;
+  let skipped = 0;
   let dailyUpserts = 0;
   let notified = 0;
   const seenIds = new Set();
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    let market = findMarketByName(byName, row.market);
+    const market = findMarketByName(byName, row.market);
 
     if (!market) {
-      try {
-        market = await insertScrapedMarket(row, 100 + i);
-        dbMarkets.push(market);
-        byName.set(normalize(market.name), market);
-        inserted += 1;
-        console.log(`[scraper] New market saved: ${market.name} (${market.id})`);
-      } catch (insertErr) {
-        console.error(
-          `[scraper] Insert failed for ${row.market}:`,
-          insertErr.message
-        );
-        dbMarkets = await loadAppMarkets();
-        byName = indexMarketsByName(dbMarkets);
-        market = findMarketByName(byName, row.market);
-        if (!market) continue;
-      }
+      skipped += 1;
+      continue;
     }
 
     const id = market.id;
@@ -539,9 +539,9 @@ async function applyScrapedRows(rows) {
 
   await cache.del('markets:v3');
   console.log(
-    `[scraper] Done — matched ${matched}/${rows.length}, inserted ${inserted}, daily ${dailyUpserts}, notify ${notified} (${todayIst}) @ ${now}`
+    `[scraper] Done — matched ${matched}/${rows.length}, skipped ${skipped}, daily ${dailyUpserts}, notify ${notified} (${todayIst}) @ ${now}`
   );
-  return { matched, inserted, dailyUpserts, notified };
+  return { matched, skipped, dailyUpserts, notified };
 }
 
 async function scrapeAndStore() {

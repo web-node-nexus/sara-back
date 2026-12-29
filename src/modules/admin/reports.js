@@ -71,6 +71,7 @@ router.get(
          FROM markets m
          WHERE m.id NOT LIKE 'starline-%'
            AND m.id NOT LIKE 'jackpot-%'
+           AND m.source IN ('admin', 'seed')
          ORDER BY m.open_time IS NULL, m.open_time ASC, m.name ASC`
       );
       const dailyRows = await query(
@@ -269,6 +270,7 @@ router.get(
         if (!matchedUsers.length) {
           const markets = await query(
             `SELECT id, name FROM markets WHERE is_active = 1
+               AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed'))
              ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
@@ -383,6 +385,7 @@ router.get(
 
       const markets = await query(
         `SELECT id, name FROM markets WHERE is_active = 1
+           AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed'))
          ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
@@ -462,7 +465,7 @@ router.get(
 
         if (!matchedUsers.length) {
           const markets = await query(
-            `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY open_time IS NULL, open_time ASC, name ASC`
+            `SELECT id, name FROM markets WHERE is_active = 1 AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed')) ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
             ok: true,
@@ -513,12 +516,18 @@ router.get(
       );
 
       const dailyMeta = await query(
-        `SELECT market_id AS marketId, market_name AS marketName,
-                open_time AS openTime, close_time AS closeTime,
-                scrape_timing AS scrapeTiming, result,
-                result_declared AS resultDeclared
-         FROM market_daily
-         WHERE result_date = :date`,
+        `SELECT md.market_id AS marketId, md.market_name AS marketName,
+                md.open_time AS openTime, md.close_time AS closeTime,
+                md.scrape_timing AS scrapeTiming, md.result,
+                md.result_declared AS resultDeclared
+         FROM market_daily md
+         LEFT JOIN markets m ON m.id = md.market_id
+         WHERE md.result_date = :date
+           AND (
+             md.market_id LIKE 'starline-%'
+             OR md.market_id LIKE 'jackpot-%'
+             OR m.source IN ('admin', 'seed')
+           )`,
         { date }
       );
       const metaById = new Map(dailyMeta.map((d) => [d.marketId, d]));
@@ -601,7 +610,7 @@ router.get(
       );
 
       const markets = await query(
-        `SELECT id, name FROM markets WHERE is_active = 1 ORDER BY open_time IS NULL, open_time ASC, name ASC`
+        `SELECT id, name FROM markets WHERE is_active = 1 AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed')) ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
       res.json({
@@ -641,7 +650,8 @@ router.get(
       const params = { date };
       let where = `md.result_date = :date
          AND md.market_id NOT LIKE 'starline-%'
-         AND md.market_id NOT LIKE 'jackpot-%'`;
+         AND md.market_id NOT LIKE 'jackpot-%'
+         AND m.source IN ('admin', 'seed')`;
       if (marketId) {
         where += ' AND md.market_id = :marketId';
         params.marketId = marketId;
@@ -899,6 +909,7 @@ router.get(
         if (!matched.length) {
           const markets = await query(
             `SELECT id, name FROM markets WHERE is_active = 1
+               AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed'))
              ORDER BY open_time IS NULL, open_time ASC, name ASC`
           );
           return res.json({
@@ -992,6 +1003,7 @@ router.get(
 
       const markets = await query(
         `SELECT id, name FROM markets WHERE is_active = 1
+           AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed'))
          ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
@@ -1120,6 +1132,7 @@ router.get(
       const markets = await query(
         `SELECT id, name FROM markets
          WHERE id NOT LIKE 'starline-%' AND id NOT LIKE 'jackpot-%'
+           AND source IN ('admin', 'seed')
          ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 
@@ -1782,6 +1795,7 @@ router.get(
         `SELECT id, name FROM markets
          WHERE id NOT LIKE 'starline-%'
            AND id NOT LIKE 'jackpot-%'
+           AND source IN ('admin', 'seed')
          ORDER BY open_time IS NULL, open_time ASC, name ASC`
       );
 

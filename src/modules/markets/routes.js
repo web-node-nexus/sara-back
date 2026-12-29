@@ -68,7 +68,7 @@ router.get('/', requireAuth, async (req, res, next) => {
     }
 
     const dayKey = todayKey();
-    // Merge: DB (admin + seed) + scrape markets — all active rows
+    // Only admin/seed markets. Scrape fills results when the name matches.
     const rows = await query(
       `SELECT id, name, open_time AS openTimeRaw, close_time AS closeTimeRaw,
               is_active AS isActive, sort_order AS sortOrder, source,
@@ -76,7 +76,7 @@ router.get('/', requireAuth, async (req, res, next) => {
               result, result_updated_at AS resultUpdatedAt, scrape_timing AS scrapeTiming
        FROM markets
        WHERE is_active = 1
-         AND source IN ('scrape', 'admin', 'seed')
+         AND source IN ('admin', 'seed')
        ORDER BY open_time IS NULL, open_time ASC, name ASC
        LIMIT 400`
     );
@@ -146,6 +146,11 @@ router.get('/results', requireAuth, async (req, res, next) => {
        FROM market_daily md
        LEFT JOIN markets m ON m.id = md.market_id
        WHERE ${where}
+         AND (
+           md.market_id LIKE 'starline-%'
+           OR md.market_id LIKE 'jackpot-%'
+           OR m.source IN ('admin', 'seed')
+         )
        ORDER BY COALESCE(md.open_time, m.open_time) IS NULL,
                 COALESCE(md.open_time, m.open_time), md.market_name`,
       params
@@ -182,6 +187,11 @@ router.get('/:id/games', requireAuth, async (req, res, next) => {
     const markets = await query(
       `SELECT id, name FROM markets
        WHERE id = :id AND is_active = 1
+         AND (
+           id LIKE 'starline-%'
+           OR id LIKE 'jackpot-%'
+           OR source IN ('admin', 'seed')
+         )
        LIMIT 1`,
       { id: req.params.id }
     );
