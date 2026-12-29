@@ -57,6 +57,117 @@ function listSql(table) {
           ORDER BY sort_order ASC, close_minutes ASC`;
 }
 
+function slotIdFor(kind, closeMinutes) {
+  const hh = String(Math.floor(closeMinutes / 60)).padStart(2, '0');
+  const mm = String(closeMinutes % 60).padStart(2, '0');
+  return `${kind}-${hh}${mm}`;
+}
+
+/** Add a starline or jackpot market */
+router.post(
+  '/:kind',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const kind = parseKind(req.params.kind);
+      if (!kind) {
+        return res.status(400).json({ ok: false, error: 'INVALID_KIND' });
+      }
+      const body = z.object({ timeLabel: z.string().min(3).max(32) }).parse(req.body || {});
+      const timeLabel = normalizeTimeLabel(body.timeLabel);
+      if (!timeLabel) {
+        return res.status(400).json({
+          ok: false,
+          error: 'INVALID_TIME',
+          message: 'Use time like 10:30 AM',
+        });
+      }
+      const closeMinutes = timeLabelToMinutes(timeLabel);
+      const table = TABLE[kind];
+      const clash = await query(
+        `SELECT id FROM ${table} WHERE close_minutes = :closeMinutes LIMIT 1`,
+        { closeMinutes }
+      );
+      if (clash[0]) {
+        return res.status(409).json({
+          ok: false,
+          error: 'TIME_TAKEN',
+          message: 'A market already exists at this time',
+        });
+      }
+      let id = slotIdFor(kind, closeMinutes);
+      const existing = await query(`SELECT id FROM ${table} WHERE id = :id LIMIT 1`, { id });
+      if (existing[0]) id = `${id}-${Date.now().toString().slice(-4)}`.slice(0, 40);
+      const sortRows = await query(
+        `SELECT COALESCE(MAX(sort_order), 0) + 1 AS nextSort FROM ${table}`
+      );
+      const name = `${timeLabel} ${NAME_SUFFIX[kind]}`;
+      await query(
+        `INSERT INTO ${table} (id, name, time_label, close_minutes, sort_order, is_active)
+         VALUES (:id, :name, :timeLabel, :closeMinutes, :sortOrder, 1)`,
+        {
+          id,
+          name,
+          timeLabel,
+          closeMinutes,
+          sortOrder: Number(sortRows[0]?.nextSort || 1),
+        }
+      );
+      const created = await query(
+        `SELECT id, name, time_label AS timeLabel, close_minutes AS closeMinutes,
+                is_active AS isActive, sort_order AS sortOrder
+         FROM ${table} WHERE id = :id LIMIT 1`,
+        { id }
+      );
+      res.status(201).json({ ok: true, kind, slot: mapRow(created[0]) });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Delete a starline or jackpot market when it has no bids */
+router.delete(
+  '/:kind/:id',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const kind = parseKind(req.params.kind);
+      if (!kind) {
+        return res.status(400).json({ ok: false, error: 'INVALID_KIND' });
+      }
+      const id = String(req.params.id);
+      const table = TABLE[kind];
+      const rows = await query(`SELECT id FROM ${table} WHERE id = :id LIMIT 1`, { id });
+      if (!rows[0]) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      const bids = await query(
+        `SELECT COUNT(*) AS n FROM bids WHERE market_id = :id`,
+        { id }
+      );
+      if (Number(bids[0]?.n || 0) > 0) {
+        return res.status(409).json({
+          ok: false,
+          error: 'HAS_BIDS',
+          message: 'This market has bids. Turn Play OFF instead of deleting it.',
+        });
+      }
+      if (kind === 'starline') {
+        await query(`DELETE FROM starline_results WHERE slot_id = :id`, { id });
+      }
+      await query(`DELETE FROM market_daily WHERE market_id = :id`, { id });
+      await query(`DELETE FROM slot_result_holds WHERE market_id = :id`, { id });
+      await query(`DELETE FROM ${table} WHERE id = :id`, { id });
+      res.json({ ok: true, deleted: true, id });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 /** List starline or jackpot slots for Game On/Off screen */
 router.get(
   '/game-on-off',

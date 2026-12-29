@@ -9,7 +9,13 @@ const {
   signAccess,
   signRefresh,
   requireAuth,
+  requireAuthAllowBlocked,
 } = require('../../middleware/auth');
+const {
+  accessDenial,
+  ensureAccountAccessSchema,
+  markPending,
+} = require('../../services/accountAccess');
 const {
   sendSmsOtp,
   hashOtp,
@@ -78,8 +84,9 @@ router.post('/check-phone', async (req, res, next) => {
     if (!phone) {
       return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
     }
+    await ensureAccountAccessSchema();
     const rows = await query(
-      `SELECT id, role, status FROM users
+      `SELECT id, role, status, block_kind AS blockKind FROM users
        WHERE phone = :phone OR login_id = :phone
        LIMIT 1`,
       { phone }
@@ -93,8 +100,9 @@ router.post('/check-phone', async (req, res, next) => {
         purpose: 'signup',
       });
     }
-    if (user.status !== 'active') {
-      return res.status(403).json({ ok: false, error: 'ACCOUNT_BLOCKED' });
+    const denial = accessDenial(user);
+    if (denial) {
+      return res.status(denial.status).json(denial.body);
     }
     return res.json({
       ok: true,
@@ -301,6 +309,9 @@ router.post('/set-password', async (req, res, next) => {
       { loginId: phone, phone, hash, name, status: userStatus }
     );
     const userId = result.insertId;
+    if (userStatus !== 'active') {
+      await markPending(userId);
+    }
     const initialBalance = welcomeBonus > 0 ? welcomeBonus : 0;
     await query(
       `INSERT INTO wallets (user_id, balance) VALUES (:userId, :balance)`,
@@ -350,23 +361,22 @@ router.post('/login-password', async (req, res, next) => {
       return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
     }
 
+    await ensureAccountAccessSchema();
     const rows = await query(
-      `SELECT id, login_id, phone, password_hash, name, role, status
+      `SELECT id, login_id, phone, password_hash, name, role, status,
+              block_kind AS blockKind
        FROM users
        WHERE login_id = :loginId OR phone = :phone
        LIMIT 1`,
       { loginId, phone: phone || loginId }
     );
     const user = rows[0];
-    if (!user || user.status !== 'active') {
-      if (user && user.status === 'blocked') {
-        return res.status(403).json({
-          ok: false,
-          error: 'ACCOUNT_PENDING',
-          message: 'Account pending admin approval',
-        });
-      }
+    if (!user) {
       return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
+    }
+    const denial = accessDenial(user);
+    if (denial) {
+      return res.status(denial.status).json(denial.body);
     }
     const ok = await bcrypt.compare(body.password, user.password_hash);
     if (!ok) {
@@ -434,13 +444,22 @@ router.post('/login', async (req, res, next) => {
       .parse(req.body);
     const id = body.loginId.trim().toLowerCase();
     const phone = normalizePhone(id);
+    await ensureAccountAccessSchema();
     const rows = await query(
-      `SELECT id, login_id, phone, password_hash, name, role, status
+      `SELECT id, login_id, phone, password_hash, name, role, status,
+              block_kind AS blockKind
        FROM users WHERE login_id = :id OR phone = :phone LIMIT 1`,
       { id, phone: phone || id }
     );
     const user = rows[0];
-    if (!user || user.status !== 'active') {
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
+    }
+    const denial = accessDenial(user);
+    if (denial) {
+      return res.status(denial.status).json(denial.body);
+    }
+    if (user.status !== 'active') {
       return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
     }
     const ok = await bcrypt.compare(body.password, user.password_hash);
@@ -484,13 +503,19 @@ router.post('/refresh', async (req, res, next) => {
     if (!rows[0]) {
       return res.status(401).json({ ok: false, error: 'INVALID_TOKEN' });
     }
+    await ensureAccountAccessSchema();
     const users = await query(
-      `SELECT id, login_id, name, role, phone, status FROM users WHERE id = :id LIMIT 1`,
+      `SELECT id, login_id, name, role, phone, status, block_kind AS blockKind
+       FROM users WHERE id = :id LIMIT 1`,
       { id: decoded.sub }
     );
     const user = users[0];
-    if (!user || user.status !== 'active') {
+    if (!user) {
       return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    }
+    const denial = accessDenial(user);
+    if (denial) {
+      return res.status(denial.status).json(denial.body);
     }
     const accessToken = signAccess({
       sub: user.id,
@@ -503,7 +528,7 @@ router.post('/refresh', async (req, res, next) => {
   }
 });
 
-router.post('/logout', requireAuth, async (req, res, next) => {
+router.post('/logout', requireAuthAllowBlocked, async (req, res, next) => {
   try {
     const refreshToken = req.body.refreshToken;
     if (refreshToken) {

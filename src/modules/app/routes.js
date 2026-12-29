@@ -11,7 +11,9 @@ const { getPublicNotices } = require('../../services/noticeService');
 const {
   getCalculatorGateSettings,
   publicConfig,
+  logAttempt,
 } = require('../../services/calculatorGate');
+const { z } = require('zod');
 
 const router = express.Router();
 
@@ -54,11 +56,34 @@ router.get('/config', async (_req, res, next) => {
   }
 });
 
-/** Admin app lock — public, needed before login */
-router.get('/calculator-gate', async (_req, res, next) => {
+/** App lock — public, needed before login. ?app=provider for the service provider app. */
+router.get('/calculator-gate', async (req, res, next) => {
   try {
-    const settings = await getCalculatorGateSettings();
+    const target =
+      String(req.query.app || '').toLowerCase() === 'provider' ? 'provider' : 'admin';
+    const settings = await getCalculatorGateSettings(target);
     res.json({ ok: true, calculatorGate: publicConfig(settings) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/calculator-gate/log', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        success: z.boolean(),
+        displayValue: z.string().max(64).optional(),
+        deviceHint: z.string().max(120).optional(),
+      })
+      .parse(req.body);
+    await logAttempt({
+      userId: null,
+      deviceHint: body.deviceHint,
+      success: body.success,
+      displayValue: body.displayValue,
+    });
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }

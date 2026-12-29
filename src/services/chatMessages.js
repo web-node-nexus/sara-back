@@ -16,7 +16,7 @@ async function indexExists(table, index) {
   return Number(rows[0]?.n || 0) > 0;
 }
 
-/** Mirrors migrations 042/043/045/048 so a deploy without `migrate` cannot break chat. */
+/** Mirrors migrations 042/043/045/048/052 so a deploy without `migrate` cannot break chat. */
 async function applyChatFeatureSchema() {
   if (!(await columnExists('chat_messages', 'reply_to_id'))) {
     await query(
@@ -58,6 +58,20 @@ async function applyDeletionSchema() {
   if (!(await indexExists('chat_messages', 'idx_messages_kind_id'))) {
     await query(`ALTER TABLE chat_messages ADD KEY idx_messages_kind_id (kind, id)`);
   }
+  await query(
+    `CREATE TABLE IF NOT EXISTS chat_thread_clears (
+       user_id BIGINT UNSIGNED NOT NULL,
+       thread_id BIGINT UNSIGNED NOT NULL,
+       cleared_message_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+       cleared_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       PRIMARY KEY (user_id, thread_id),
+       KEY idx_thread_clears_thread (thread_id),
+       CONSTRAINT fk_thread_clear_user FOREIGN KEY (user_id)
+         REFERENCES users(id) ON DELETE CASCADE,
+       CONSTRAINT fk_thread_clear_thread FOREIGN KEY (thread_id)
+         REFERENCES chat_threads(id) ON DELETE CASCADE
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+  );
   await query(
     `CREATE TABLE IF NOT EXISTS chat_message_hidden (
        user_id BIGINT UNSIGNED NOT NULL,

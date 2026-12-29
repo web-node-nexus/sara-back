@@ -200,6 +200,8 @@ async function sendChatPush({
   body,
   threadId,
   senderRole,
+  userId,
+  userName,
 }) {
   return sendToUser({
     recipientUserId,
@@ -211,6 +213,8 @@ async function sendChatPush({
       type: 'chat',
       threadId,
       senderRole: senderRole || '',
+      userId: userId || '',
+      userName: userName || '',
     },
   });
 }

@@ -13,6 +13,10 @@ const {
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
 const { adjustPlayerWallet } = require('../../services/walletAdjust');
+const {
+  clearBlock,
+  markSuspended,
+} = require('../../services/accountAccess');
 
 const router = express.Router();
 
@@ -396,16 +400,19 @@ router.patch(
       await query(
         `UPDATE users SET
            name = COALESCE(:name, name),
-           status = COALESCE(:status, status),
            password_hash = COALESCE(:hash, password_hash)
          WHERE id = :id`,
         {
           id,
           name: body.name != null ? body.name.trim() : null,
-          status: body.status || null,
           hash: passwordHash,
         }
       );
+      if (body.status === 'blocked') {
+        await markSuspended(id);
+      } else if (body.status === 'active') {
+        await clearBlock(id);
+      }
 
       if (body.password) {
         notifyAdminActivity(id, {
@@ -518,10 +525,7 @@ router.delete(
         }).catch(() => undefined);
         await query(`DELETE FROM users WHERE id = :id`, { id });
       } else {
-        await query(
-          `UPDATE users SET status = 'blocked' WHERE id = :id`,
-          { id }
-        );
+        await markSuspended(id);
         notifyAdminActivity(id, {
           title: 'Account deactivated',
           body: 'Admin deactivated your account.',

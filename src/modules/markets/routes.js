@@ -158,7 +158,7 @@ router.get('/results', requireAuth, async (req, res, next) => {
 
 router.get('/:id/results', requireAuth, async (req, res, next) => {
   try {
-    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 180);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 400);
     const rows = await query(
       `SELECT md.market_id AS id, md.market_name AS name, md.result,
               DATE_FORMAT(md.result_date, '%Y-%m-%d') AS resultDate,

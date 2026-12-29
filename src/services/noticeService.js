@@ -9,7 +9,21 @@ const DEFAULTS = {
   flashEnabled: false,
   marqueeTitle: '',
   marqueeDescription: '',
+  updatedAt: null,
+  flashRev: 0,
 };
+
+async function ensureFlashRevColumn() {
+  try {
+    await query(`SELECT flash_rev FROM notice_settings LIMIT 1`);
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    await query(
+      `ALTER TABLE notice_settings
+         ADD COLUMN flash_rev INT UNSIGNED NOT NULL DEFAULT 0`
+    );
+  }
+}
 
 function mapSettings(row) {
   if (!row) return { ...DEFAULTS };
@@ -19,6 +33,8 @@ function mapSettings(row) {
     flashEnabled: !!row.flash_enabled,
     marqueeTitle: row.marquee_title || '',
     marqueeDescription: row.marquee_description || '',
+    updatedAt: row.updated_at || null,
+    flashRev: Number(row.flash_rev || 0),
   };
 }
 
@@ -40,23 +56,27 @@ async function bustCache() {
 
 async function getSettingsRow() {
   const rows = await query(
-    `SELECT flash_title, flash_message, flash_enabled,
-            marquee_title, marquee_description
+    `SELECT flash_title, flash_message, flash_enabled, flash_rev,
+            marquee_title, marquee_description, updated_at
      FROM notice_settings WHERE id = 1 LIMIT 1`
   );
   return rows[0] || null;
 }
 
 async function getNoticeSettings() {
+  await ensureFlashRevColumn();
   return mapSettings(await getSettingsRow());
 }
 
 async function updateFlash({ title, message, enabled }) {
+  await ensureFlashRevColumn();
   await query(
     `UPDATE notice_settings SET
        flash_title = :title,
        flash_message = :message,
-       flash_enabled = :enabled
+       flash_enabled = :enabled,
+       flash_rev = flash_rev + 1,
+       updated_at = CURRENT_TIMESTAMP
      WHERE id = 1`,
     {
       title: String(title || '').slice(0, 255),
@@ -65,7 +85,46 @@ async function updateFlash({ title, message, enabled }) {
     }
   );
   await bustCache();
+  pingPlayersFlashUpdated().catch((err) =>
+    console.error('[notices] flash ping failed:', err.message)
+  );
   return getNoticeSettings();
+}
+
+async function pingPlayersFlashUpdated() {
+  const { getFirebaseAdmin } = require('./pushNotifications');
+  const admin = getFirebaseAdmin();
+  if (!admin) return { sent: 0, skipped: 'no_firebase' };
+  const rows = await query(
+    `SELECT DISTINCT dt.token
+     FROM device_tokens dt
+     INNER JOIN users u ON u.id = dt.user_id
+     WHERE dt.is_active = 1
+       AND u.role = 'player'
+       AND u.status = 'active'`
+  );
+  const tokens = rows.map((r) => r.token).filter(Boolean);
+  if (!tokens.length) return { sent: 0, skipped: 'no_tokens' };
+
+  let sent = 0;
+  for (let i = 0; i < tokens.length; i += 500) {
+    const chunk = tokens.slice(i, i + 500);
+    try {
+      const result = await admin.messaging().sendEachForMulticast({
+        tokens: chunk,
+        data: { type: 'flash_notice' },
+        android: { priority: 'high', ttl: 60 * 1000 },
+        apns: {
+          headers: { 'apns-priority': '10', 'apns-push-type': 'background' },
+          payload: { aps: { contentAvailable: true } },
+        },
+      });
+      sent += result.successCount;
+    } catch (err) {
+      console.error('[notices] flash ping multicast:', err.message);
+    }
+  }
+  return { sent };
 }
 
 async function updateMarquee({ title, description }) {
@@ -179,6 +238,8 @@ async function getPublicNotices() {
       enabled: settings.flashEnabled,
       title: settings.flashTitle,
       message: settings.flashMessage,
+      updatedAt: settings.updatedAt,
+      rev: settings.flashRev,
     },
     marquee: {
       title: settings.marqueeTitle,
@@ -186,7 +247,7 @@ async function getPublicNotices() {
     },
     board,
   };
-  await cache.set(CACHE_KEY, payload, 60);
+  await cache.set(CACHE_KEY, payload, 4);
   return payload;
 }
 

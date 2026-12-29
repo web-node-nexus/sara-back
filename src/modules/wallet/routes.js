@@ -5,7 +5,7 @@ const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { createPayment } = require('../payments/imb');
 const { creditDepositFromOrder, tryCreditIfImbPaid } = require('./service');
-const { config } = require('../../config/env');
+const { getDepositRuntime } = require('../../services/paymentGateway');
 const { expandBidLedgerRows } = require('../../services/expandBidLedger');
 const { repairUserBidLedger } = require('../../services/bidLedgerSync');
 const { toIso } = require('../../utils/toIso');
@@ -17,6 +17,7 @@ const {
   withdrawPublicConfig,
 } = require('../../services/appSettings');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const { ensureAddMoneyEditSchema } = require('../../services/addMoneyEdits');
 const { notifyWithdrawEventAsync } = require('../../services/withdrawNotifications');
 const {
   dedupePaymentRows,
@@ -46,8 +47,27 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
     const limit = Math.min(Number(req.query.limit) || 50, 300);
     const cursor = req.query.cursor ? Number(req.query.cursor) : null;
     const kind = String(req.query.kind || '').trim().toLowerCase();
+    let editsReady = true;
+    try {
+      await ensureAddMoneyEditSchema();
+    } catch (schemaErr) {
+      editsReady = false;
+      console.warn('[ledger] add money edit schema skipped:', schemaErr.message);
+    }
+
     let kindSql = '';
-    if (kind === 'add_fund') kindSql = `AND (${ADD_FUND_SQL} OR l.ref_type = 'add_money_edit')`;
+    if (kind === 'add_fund') {
+      // User Add Fund history keeps auto deposits and unedited manual credits.
+      // Edited manual deposits stay in admin reports, not in the player list.
+      kindSql = `AND (${ADD_FUND_SQL})
+         AND (l.ref_type IS NULL OR l.ref_type <> 'add_money_edit')`;
+      if (editsReady) {
+        kindSql += `
+         AND NOT EXISTS (
+           SELECT 1 FROM add_money_edits ame WHERE ame.ledger_id = l.id
+         )`;
+      }
+    }
     else if (kind === 'withdraw') kindSql = `AND l.type = 'withdraw'`;
     else {
       try {
@@ -84,11 +104,18 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
              GROUP BY ref_id
            ) lw ON lw.ref_id = l.ref_id AND l.ref_type = 'withdraw_request'`
         : '';
+    const editedSql =
+      !editsReady || kind === 'add_fund' || kind === 'withdraw'
+        ? ''
+        : `, EXISTS (
+             SELECT 1 FROM add_money_edits ame WHERE ame.ledger_id = l.id
+           ) AS edited`;
 
     const rows = await query(
       `SELECT l.id, l.type, l.amount, l.balance_after AS balanceAfter, l.note,
               l.ref_type AS refType, l.ref_id AS refId, l.created_at AS createdAt
               ${withdrawStatusSql}
+              ${editedSql}
        FROM wallet_ledger l
        ${withdrawJoinSql}
        WHERE l.user_id = :userId
@@ -105,6 +132,7 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
         : await expandBidLedgerRows(req.user.id, rows);
     const items = expanded.map((row) => ({
       ...row,
+      edited: row.edited === true || Number(row.edited) === 1,
       createdAt: toIso(row.createdAt),
     }));
     const nextCursor = rows.length ? rows[rows.length - 1].id : null;
@@ -145,13 +173,14 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
     );
     const phone = users[0]?.phone || '9999999999';
 
+    const runtime = await getDepositRuntime();
     const result = await query(
       `INSERT INTO payment_orders (user_id, amount, status, merchant_id)
        VALUES (:userId, :amount, 'pending', :merchantId)`,
       {
         userId: req.user.id,
         amount: body.amount,
-        merchantId: config.imb.merchantId,
+        merchantId: runtime.merchantId,
       }
     );
     const orderId = result.insertId;
@@ -183,7 +212,7 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       }
     );
 
-    if (config.imb.mock) {
+    if (runtime.mock) {
       await creditDepositFromOrder(orderId, pay.imbRef);
     }
 
@@ -197,9 +226,9 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       paytmLink: pay.paytmLink,
       checkLink: pay.checkLink,
       imbRef: pay.imbRef,
-      redirectUrl: config.imb.redirectUrl,
-      mockAutoCredited: config.imb.mock,
-      status: config.imb.mock ? 'paid' : 'pending',
+      redirectUrl: runtime.redirectUrl,
+      mockAutoCredited: runtime.mock,
+      status: runtime.mock ? 'paid' : 'pending',
     });
   } catch (err) {
     next(err);

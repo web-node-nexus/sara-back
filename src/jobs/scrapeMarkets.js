@@ -1,10 +1,10 @@
 /**
  * Market scraper job
  *
- * - Updates live result/timing on matching DB markets (seed + admin kept as-is)
- * - Inserts NEW scrape-only markets as OFF (admin must enable Game On/Off)
- * - Never overwrites admin play ON/OFF on existing scrape rows
- * - User home shows only is_active=1 markets
+ * - Matches website rows to markets already in the app by name
+ * - Writes only the result (and daily history) for a name match
+ * - Never inserts a new market from the website
+ * - Never overwrites admin play ON/OFF or open/close times
  *
  * Target URL: env SCRAPE_URL
  */
@@ -212,6 +212,116 @@ async function isStalePreviousDayResult(marketId, scrapedResult, gameDate) {
   return normalizeResult(prev[0].result) === normalizeResult(scrapedResult);
 }
 
+async function loadAppMarkets() {
+  return query(
+    `SELECT id, name, source,
+            open_time AS openTime, close_time AS closeTime
+     FROM markets
+     WHERE id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'`
+  );
+}
+
+function findMarketByName(markets, scrapedName) {
+  const key = normalize(scrapedName);
+  if (!key) return null;
+  return (markets || []).find((m) => normalize(m.name) === key) || null;
+}
+
+async function applyScrapedRows(rows) {
+  const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+  const todayIst = marketGameDateString();
+  const appSettings = await getAppSettings();
+  const dbMarkets = await loadAppMarkets();
+  let matched = 0;
+  let skipped = 0;
+  let dailyUpserts = 0;
+
+  for (const row of rows) {
+    const market = findMarketByName(dbMarkets, row.market);
+    if (!market) {
+      skipped += 1;
+      continue;
+    }
+
+    const id = market.id;
+    const resultVal = (row.result || '').trim() || null;
+    const allowAutoResult = canAutoResultForMarket(appSettings, market.name, id);
+    const openSql = market.openTime || '10:00:00';
+    const closeSql = market.closeTime || '23:00:00';
+    const marketDate = marketGameDateForMarket(openSql, closeSql);
+    const stale = allowAutoResult
+      ? await isStalePreviousDayResult(id, resultVal, marketDate)
+      : false;
+    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
+
+    try {
+      const dailyOut = await upsertMarketDaily({
+        marketId: id,
+        marketName: market.name,
+        openTime: market.openTime || null,
+        closeTime: market.closeTime || null,
+        scrapeTiming: row.timing || null,
+        result: effectiveResult,
+        resultDate: marketDate,
+      });
+      dailyUpserts += 1;
+
+      if (dailyOut?.shouldNotify && dailyOut.result) {
+        notifyResultToAllPlayersAsync({
+          kind: detectResultKind({
+            marketId: id,
+            marketName: market.name,
+          }),
+          marketId: id,
+          marketName: market.name,
+          result: dailyOut.result,
+          resultDate: dailyOut.resultDate || marketDate,
+        });
+      }
+
+      if (dailyOut?.declared && dailyOut.result) {
+        try {
+          await settleMarketBids({
+            marketId: id,
+            marketName: market.name,
+            result: dailyOut.result,
+            resultDate: dailyOut.resultDate || marketDate,
+          });
+        } catch (settleErr) {
+          console.error(`[scraper] Settle failed for ${id}:`, settleErr.message);
+        }
+      }
+
+      if (effectiveResult || row.timing || stale) {
+        await query(
+          `UPDATE markets
+           SET result = IF(:stale = 1, NULL, COALESCE(:result, result)),
+               scrape_timing = COALESCE(:timing, scrape_timing),
+               result_updated_at = IF(:result IS NOT NULL, :now, IF(:stale = 1, NULL, result_updated_at))
+           WHERE id = :id`,
+          {
+            id,
+            result: effectiveResult,
+            timing: row.timing || null,
+            now,
+            stale: stale ? 1 : 0,
+          }
+        );
+      }
+      matched += 1;
+    } catch (dbErr) {
+      console.error(`[scraper] Result update failed for ${id}:`, dbErr.message);
+    }
+  }
+
+  await cache.del('markets:v3');
+  console.log(
+    `[scraper] Done — matched ${matched}/${rows.length}, skipped ${skipped} unmatched, daily ${dailyUpserts} (${todayIst}) @ ${now}`
+  );
+  return { matched, skipped, dailyUpserts };
+}
+
 async function scrapeAndStore() {
   try {
     await resetLiveMarketsIfDue();
@@ -271,150 +381,7 @@ async function scrapeAndStore() {
     return;
   }
 
-  const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
-  const scrapedIds = [];
-  let upserted = 0;
-  let dailyUpserts = 0;
-  const todayIst = marketGameDateString();
-  const appSettings = await getAppSettings();
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    const id = resolveMarketId(row.market);
-    scrapedIds.push(id);
-
-    const resultVal = (row.result || '').trim() || null;
-    const allowAutoResult = canAutoResultForMarket(appSettings, row.market, id);
-    const { openTime, closeTime } = parseOpenClose(row.timing);
-    const openSql = openTime || '10:00:00';
-    const closeSql = closeTime || '23:00:00';
-    const marketDate = marketGameDateForMarket(openSql, closeSql);
-    const stale = allowAutoResult
-      ? await isStalePreviousDayResult(id, resultVal, marketDate)
-      : false;
-    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
-
-    try {
-      const existing = await query(
-        `SELECT source FROM markets WHERE id = :id LIMIT 1`,
-        { id }
-      );
-      const src = existing[0]?.source;
-
-      // Admin-created games: never auto-declare / overwrite from scrape
-      if (src === 'admin') {
-        upserted++;
-        continue;
-      }
-
-      // Always persist today's IST daily snapshot (no duplicate rows)
-      const dailyOut = await upsertMarketDaily({
-        marketId: id,
-        marketName: row.market.trim(),
-        openTime: openTime || null,
-        closeTime: closeTime || null,
-        scrapeTiming: row.timing || null,
-        result: effectiveResult,
-        resultDate: marketDate,
-      });
-      dailyUpserts++;
-
-      // New / changed declared result → push to all players
-      if (dailyOut?.shouldNotify && dailyOut.result) {
-        notifyResultToAllPlayersAsync({
-          kind: detectResultKind({
-            marketId: id,
-            marketName: row.market.trim(),
-          }),
-          marketId: id,
-          marketName: row.market.trim(),
-          result: dailyOut.result,
-          resultDate: dailyOut.resultDate || marketDate,
-        });
-      }
-
-      if (dailyOut?.declared && dailyOut.result) {
-        try {
-          await settleMarketBids({
-            marketId: id,
-            marketName: row.market.trim(),
-            result: dailyOut.result,
-            resultDate: dailyOut.resultDate || marketDate,
-          });
-        } catch (settleErr) {
-          console.error(`[scraper] Settle failed for ${id}:`, settleErr.message);
-        }
-      }
-
-      // Seed markets: refresh live result only — keep source & schedule
-      if (src === 'seed') {
-        if (effectiveResult || row.timing || stale) {
-          await query(
-            `UPDATE markets
-             SET result = IF(:stale = 1, NULL, COALESCE(:result, result)),
-                 scrape_timing = COALESCE(:timing, scrape_timing),
-                 result_updated_at = IF(:result IS NOT NULL, :now, IF(:stale = 1, NULL, result_updated_at)),
-                 open_time = IF(:hasTimes = 1, :openTime, open_time),
-                 close_time = IF(:hasTimes = 1, :closeTime, close_time)
-               WHERE id = :id AND source = 'seed'`,
-            {
-              id,
-              result: effectiveResult,
-              timing: row.timing || null,
-              now,
-              openTime: openSql,
-              closeTime: closeSql,
-              hasTimes: openTime && closeTime ? 1 : 0,
-              stale: stale ? 1 : 0,
-            }
-          );
-        }
-        upserted++;
-        continue;
-      }
-
-      // New scrape games stay OFF until admin enables them in Game On/Off.
-      // Existing rows keep whatever play flag the admin set.
-      await query(
-        `INSERT INTO markets
-          (id, name, open_time, close_time, is_active, source, sort_order,
-           result, scrape_timing, result_updated_at)
-         VALUES
-          (:id, :name, :openTime, :closeTime, 0, 'scrape', :sort,
-           :result, :timing, :now)
-         ON DUPLICATE KEY UPDATE
-           name = VALUES(name),
-           source = 'scrape',
-           sort_order = VALUES(sort_order),
-           result = IF(:stale = 1, NULL, VALUES(result)),
-           scrape_timing = VALUES(scrape_timing),
-           result_updated_at = IF(:stale = 1, NULL, VALUES(result_updated_at)),
-           open_time = IF(:hasTimes = 1, VALUES(open_time), open_time),
-           close_time = IF(:hasTimes = 1, VALUES(close_time), close_time)`,
-        {
-          id,
-          name: row.market.trim(),
-          openTime: openSql,
-          closeTime: closeSql,
-          sort: i + 1,
-          result: effectiveResult,
-          timing: row.timing || null,
-          now,
-          hasTimes: openTime && closeTime ? 1 : 0,
-          stale: stale ? 1 : 0,
-        }
-      );
-      upserted++;
-    } catch (dbErr) {
-      console.error(`[scraper] Upsert failed for ${id}:`, dbErr.message);
-    }
-  }
-
-  await cache.del('markets:v3');
-
-  console.log(
-    `[scraper] Done — markets ${upserted}/${rows.length}, daily ${dailyUpserts} (${todayIst}) @ ${now}`
-  );
+  await applyScrapedRows(rows);
 }
 
 function startScrapeJob() {
@@ -431,4 +398,10 @@ function startScrapeJob() {
   console.log('[scraper] Scheduled: every 2 minutes (markets from scrape)');
 }
 
-module.exports = { startScrapeJob, scrapeAndStore };
+module.exports = {
+  startScrapeJob,
+  scrapeAndStore,
+  applyScrapedRows,
+  findMarketByName,
+  normalize,
+};

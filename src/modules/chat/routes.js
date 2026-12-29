@@ -35,6 +35,28 @@ function canAccessThread(threadUserId, user) {
   return Number(threadUserId) === Number(user.id);
 }
 
+/** Double tick: the other side's app is online and has received the messages. */
+async function markIncomingDelivered(user) {
+  if (user.role === 'player') {
+    await query(
+      `UPDATE chat_messages m
+       JOIN chat_threads t ON t.id = m.thread_id
+       SET m.status = 'delivered'
+       WHERE t.user_id = :userId
+         AND m.sender_role = 'provider'
+         AND m.status = 'sent'`,
+      { userId: user.id }
+    );
+    return;
+  }
+  await query(
+    `UPDATE chat_messages
+     SET status = 'delivered'
+     WHERE sender_role = 'user'
+       AND status = 'sent'`
+  );
+}
+
 function shapeMessage(row, reactions, viewerId) {
   const {
     replyId,
@@ -271,6 +293,7 @@ router.get(
   async (req, res, next) => {
     try {
       const limit = Math.min(Number(req.query.limit) || 50, 100);
+      await ensureChatFeatureSchema();
 
       if (req.user.role === 'player') {
         const rows = await query(
@@ -300,6 +323,7 @@ router.get(
            LIMIT ${limit}`,
           { userId: req.user.id }
         );
+        await markIncomingDelivered(req.user);
         return res.json({ ok: true, items: rows });
       }
 
@@ -333,12 +357,19 @@ router.get(
          FROM chat_threads t
          JOIN users u ON u.id = t.user_id
          LEFT JOIN users cp ON cp.id = t.claimed_provider_id
+         LEFT JOIN chat_thread_clears clr
+           ON clr.thread_id = t.id AND clr.user_id = :me
+         WHERE clr.thread_id IS NULL
+            OR COALESCE((
+                 SELECT MAX(m.id) FROM chat_messages m WHERE m.thread_id = t.id
+               ), 0) > clr.cleared_message_id
          ORDER BY
            CASE WHEN t.claimed_provider_id IS NULL THEN 0 ELSE 1 END,
            t.updated_at DESC
          LIMIT ${limit}`,
         { me: req.user.id }
       );
+      await markIncomingDelivered(req.user);
       res.json({ ok: true, items: rows });
     } catch (err) {
       next(err);
@@ -354,9 +385,10 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
 
     const threads = await query(
       `SELECT t.id, t.user_id, t.provider_id, t.claimed_provider_id,
-              cp.name AS claimedProviderName
+              cp.name AS claimedProviderName, u.name AS userName
        FROM chat_threads t
        LEFT JOIN users cp ON cp.id = t.claimed_provider_id
+       LEFT JOIN users u ON u.id = t.user_id
        WHERE t.id = :id LIMIT 1`,
       { id: threadId }
     );
@@ -406,6 +438,10 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
            SELECT 1 FROM chat_message_hidden h
            WHERE h.user_id = :viewerId AND h.message_id = m.id
          )
+         AND m.id > COALESCE((
+           SELECT c.cleared_message_id FROM chat_thread_clears c
+           WHERE c.user_id = :viewerId AND c.thread_id = :threadId
+         ), 0)
        ORDER BY m.id DESC
        LIMIT ${limit}`,
       { threadId, cursor, viewerId: req.user.id }
@@ -429,6 +465,7 @@ router.get('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff,
         providerId: thread.provider_id,
         claimedProviderId: thread.claimed_provider_id,
         claimedProviderName: thread.claimedProviderName || null,
+        userName: thread.userName || null,
         supportBlocked: await isUserSupportBlocked(thread.user_id),
         claimStatus:
           !thread.claimed_provider_id
@@ -618,6 +655,8 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
             body: preview,
             threadId,
             senderRole,
+            userId: req.user.id,
+            userName: pushTitle,
           });
         } else {
           await sendChatPush({
@@ -626,6 +665,8 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
             body: preview,
             threadId,
             senderRole,
+            userId: thread.user_id,
+            userName: '',
           });
         }
       } catch (err) {
@@ -741,6 +782,48 @@ router.post(
         emoji,
       });
       res.json({ ok: true, messageId, reactions });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** Clear this thread for the signed-in provider only. The player keeps the chat. */
+router.post(
+  '/threads/:threadId/clear',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const threadId = Number(req.params.threadId);
+      if (!Number.isInteger(threadId) || threadId <= 0) {
+        return res.status(400).json({ ok: false, error: 'INVALID_THREAD' });
+      }
+      await ensureChatFeatureSchema();
+      const threads = await query(
+        `SELECT id, user_id FROM chat_threads WHERE id = :id LIMIT 1`,
+        { id: threadId }
+      );
+      if (!threads[0]) {
+        return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+      }
+      const latest = await query(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM chat_messages WHERE thread_id = :id`,
+        { id: threadId }
+      );
+      await query(
+        `INSERT INTO chat_thread_clears (user_id, thread_id, cleared_message_id, cleared_at)
+         VALUES (:userId, :threadId, :clearedMessageId, NOW())
+         ON DUPLICATE KEY UPDATE
+           cleared_message_id = VALUES(cleared_message_id),
+           cleared_at = NOW()`,
+        {
+          userId: req.user.id,
+          threadId,
+          clearedMessageId: Number(latest[0]?.id || 0),
+        }
+      );
+      res.json({ ok: true, threadId });
     } catch (err) {
       next(err);
     }

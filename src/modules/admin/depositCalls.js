@@ -2,6 +2,7 @@ const express = require('express');
 const { z } = require('zod');
 const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
+const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
 
 const router = express.Router();
 
@@ -45,7 +46,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
   try {
     const q = String(req.query.q || '').trim();
     const status = String(req.query.status || 'all').trim();
-    const depositFilter = String(req.query.deposit || 'all').trim(); // all | has | none
+    const depositFilter = String(req.query.deposit || 'has').trim(); // all | has | none
     const sort = String(req.query.sort || 'newest').trim(); // newest | oldest | deposit_high | deposit_low
     const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
 
@@ -60,9 +61,9 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
         ? `AND COALESCE(dcs.status, 'not_called') = :status`
         : '';
 
-    let depositSql = '';
-    if (depositFilter === 'has') depositSql = 'AND COALESCE(dep.totalDeposit, 0) > 0';
+    let depositSql = 'AND COALESCE(dep.totalDeposit, 0) > 0';
     if (depositFilter === 'none') depositSql = 'AND COALESCE(dep.totalDeposit, 0) = 0';
+    if (depositFilter === 'all') depositSql = '';
 
     const rows = await query(
       `SELECT u.id, u.name, u.phone, u.login_id AS loginId, u.status AS userStatus,
@@ -81,8 +82,8 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
                 SUM(amount) AS totalDeposit,
                 SUBSTRING_INDEX(GROUP_CONCAT(amount ORDER BY created_at DESC), ',', 1) AS lastDeposit,
                 MAX(created_at) AS lastDepositAt
-         FROM wallet_ledger
-         WHERE type = 'deposit'
+         FROM wallet_ledger l
+         WHERE ${ADD_FUND_SQL}
          GROUP BY user_id
        ) dep ON dep.user_id = u.id
        LEFT JOIN deposit_call_status dcs ON dcs.user_id = u.id
@@ -101,6 +102,12 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       { q, status: STATUS_SET.has(status) ? status : 'not_called' }
     );
 
+    const statsDepositSql =
+      depositFilter === 'none'
+        ? 'AND COALESCE(dep.totalDeposit, 0) = 0'
+        : depositFilter === 'all'
+          ? ''
+          : 'AND COALESCE(dep.totalDeposit, 0) > 0';
     const [stats] = await query(
       `SELECT
          COUNT(*) AS total,
@@ -108,8 +115,15 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
          SUM(CASE WHEN COALESCE(dcs.status, 'not_called') = 'deposited' THEN 1 ELSE 0 END) AS deposited,
          SUM(CASE WHEN COALESCE(dcs.status, 'not_called') = 'interested' THEN 1 ELSE 0 END) AS interested
        FROM users u
+       LEFT JOIN (
+         SELECT user_id, SUM(amount) AS totalDeposit
+         FROM wallet_ledger l
+         WHERE ${ADD_FUND_SQL}
+         GROUP BY user_id
+       ) dep ON dep.user_id = u.id
        LEFT JOIN deposit_call_status dcs ON dcs.user_id = u.id
-       WHERE u.role = 'player'`
+       WHERE u.role = 'player'
+         ${statsDepositSql}`
     );
 
     const items = rows.map((r, i) => ({

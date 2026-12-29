@@ -1,4 +1,9 @@
 const { config } = require('../../config/env');
+const {
+  assertImbGateway,
+  getDepositRuntime,
+  getWithdrawRuntime,
+} = require('../../services/paymentGateway');
 
 function formBody(fields) {
   const body = new URLSearchParams();
@@ -9,8 +14,8 @@ function formBody(fields) {
   return body;
 }
 
-function buildRedirectUrl(orderId) {
-  const base = String(config.imb.redirectUrl || '')
+function buildRedirectUrl(orderId, redirectUrl) {
+  const base = String(redirectUrl || config.imb.redirectUrl || '')
     .trim()
     .replace(/[?#].*$/, '');
   const url = base || 'http://127.0.0.1:4000/deposit/done';
@@ -77,7 +82,10 @@ async function createPayment({
   remark1,
   remark2,
 }) {
-  if (config.imb.mock) {
+  const runtime = await getDepositRuntime();
+  assertImbGateway(runtime, 'deposit');
+
+  if (runtime.mock) {
     const imbRef = `IMB_MOCK_${orderId}`;
     return {
       imbRef,
@@ -86,12 +94,12 @@ async function createPayment({
       phonepeLink: null,
       paytmLink: null,
       checkLink: null,
-      merchantId: config.imb.merchantId,
+      merchantId: runtime.merchantId,
       mock: true,
     };
   }
 
-  const token = String(config.imb.apiKey || '').trim();
+  const token = String(runtime.apiKey || '').trim();
   if (
     !token ||
     token === 'demo-api-key' ||
@@ -99,7 +107,7 @@ async function createPayment({
     token === 'your-imb-user-token'
   ) {
     const err = new Error(
-      'IMB API token missing. Set IMB_API_KEY from merchant dashboard → API Credentials, then restart server.'
+      'IMB API token missing. Set the deposit API token in Admin Deposit Settings, or IMB_API_KEY on the server.'
     );
     err.status = 500;
     err.code = 'IMB_CONFIG';
@@ -112,7 +120,7 @@ async function createPayment({
     order_id: String(orderId),
     customer_mobile: String(customerMobile || '9999999999'),
     // Include order_id so /deposit/done can verify + credit after payment-link redirect
-    redirect_url: buildRedirectUrl(orderId),
+    redirect_url: buildRedirectUrl(orderId, runtime.redirectUrl),
     remark1: remark1 || `user:${userId}`,
     remark2: remark2 || `SARA567 deposit ${orderId}`,
   });
@@ -143,7 +151,7 @@ async function createPayment({
     phonepeLink: result.phonepe_link || null,
     paytmLink: result.paytm_link || null,
     checkLink: result.check_link || result.checkLink || null,
-    merchantId: config.imb.merchantId,
+    merchantId: runtime.merchantId,
     mock: false,
   };
 }
@@ -258,7 +266,8 @@ function normalizeStatusToken(value) {
 }
 
 async function checkOrderStatus(orderId, { checkLink } = {}) {
-  if (config.imb.mock) {
+  const runtime = await getDepositRuntime();
+  if (runtime.mock) {
     return {
       paid: true,
       failed: false,
@@ -288,7 +297,7 @@ async function checkOrderStatus(orderId, { checkLink } = {}) {
   const { data } = await postForm(
     `${config.imb.baseUrl}/check-order-status`,
     {
-      user_token: config.imb.apiKey,
+      user_token: runtime.apiKey,
       order_id: String(orderId),
     }
   );
@@ -356,7 +365,10 @@ async function createPayout({
   upiId,
   tag,
 }) {
-  if (config.imb.mock) {
+  const runtime = await getWithdrawRuntime();
+  assertImbGateway(runtime, 'payout');
+
+  if (runtime.mock) {
     return {
       mock: true,
       responseCode: 111,
@@ -366,7 +378,7 @@ async function createPayout({
     };
   }
 
-  const token = config.imb.payoutToken || config.imb.apiKey;
+  const token = runtime.token;
   if (!token) {
     const err = new Error('IMB payout token missing');
     err.status = 500;
@@ -420,10 +432,11 @@ async function createPayout({
 }
 
 async function checkPayoutStatus(clientRef) {
-  if (config.imb.mock) {
+  const runtime = await getWithdrawRuntime();
+  if (runtime.mock) {
     return { status: 'Success', paid: true, failed: false, raw: { mock: true } };
   }
-  const token = config.imb.payoutToken || config.imb.apiKey;
+  const token = runtime.token;
   const { data } = await postJson(
     `${config.imb.payoutBaseUrl}/payout/CheckStatus`,
     { refrence: String(clientRef) },

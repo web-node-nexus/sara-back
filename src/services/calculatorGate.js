@@ -1,8 +1,6 @@
 const { query } = require('../config/db');
 const cache = require('../config/redis');
 
-const CACHE_KEY = 'calculator:gate:v1';
-
 const DEFAULTS = {
   gateEnabled: false,
   triggerValue: 16,
@@ -18,6 +16,14 @@ const DEFAULTS = {
   visualTheme: 'neon',
   displayMode: 'fullscreen',
 };
+
+function rowId(target) {
+  return String(target || '').toLowerCase() === 'provider' ? 2 : 1;
+}
+
+function cacheKey(target) {
+  return `calculator:gate:v2:${rowId(target)}`;
+}
 
 function mapRow(row) {
   if (!row) return { ...DEFAULTS };
@@ -38,29 +44,62 @@ function mapRow(row) {
   };
 }
 
-async function bustCache() {
-  await cache.del(CACHE_KEY);
+async function ensureCalculatorRows() {
+  try {
+    await query(`SELECT id FROM calculator_gate_settings LIMIT 1`);
+  } catch (err) {
+    if (err.code !== 'ER_NO_SUCH_TABLE') throw err;
+    await query(`
+      CREATE TABLE IF NOT EXISTS calculator_gate_settings (
+        id TINYINT UNSIGNED NOT NULL PRIMARY KEY DEFAULT 1,
+        gate_enabled TINYINT(1) NOT NULL DEFAULT 0,
+        trigger_value DECIMAL(18, 6) NOT NULL DEFAULT 16,
+        unlock_action VARCHAR(32) NOT NULL DEFAULT 'app',
+        allow_add TINYINT(1) NOT NULL DEFAULT 1,
+        allow_sub TINYINT(1) NOT NULL DEFAULT 1,
+        allow_mul TINYINT(1) NOT NULL DEFAULT 0,
+        allow_div TINYINT(1) NOT NULL DEFAULT 0,
+        max_attempts SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+        lock_minutes SMALLINT UNSIGNED NOT NULL DEFAULT 5,
+        show_on_resume TINYINT(1) NOT NULL DEFAULT 1,
+        superadmin_only TINYINT(1) NOT NULL DEFAULT 0,
+        visual_theme VARCHAR(32) NOT NULL DEFAULT 'neon',
+        display_mode VARCHAR(32) NOT NULL DEFAULT 'fullscreen',
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+  }
+  await query(`INSERT IGNORE INTO calculator_gate_settings (id) VALUES (1), (2)`);
 }
 
-async function getCalculatorGateSettings() {
-  const cached = await cache.get(CACHE_KEY);
+async function bustCache(target) {
+  await cache.del(cacheKey(target));
+  await cache.del('calculator:gate:v1');
+}
+
+async function getCalculatorGateSettings(target = 'admin') {
+  const key = cacheKey(target);
+  const cached = await cache.get(key);
   if (cached) return cached;
 
+  await ensureCalculatorRows();
   const rows = await query(
     `SELECT gate_enabled, trigger_value, unlock_action,
             allow_add, allow_sub, allow_mul, allow_div,
             max_attempts, lock_minutes, show_on_resume, superadmin_only,
             visual_theme, display_mode
-     FROM calculator_gate_settings WHERE id = 1 LIMIT 1`
+     FROM calculator_gate_settings WHERE id = :id LIMIT 1`,
+    { id: rowId(target) }
   );
   const settings = mapRow(rows[0]);
-  await cache.set(CACHE_KEY, settings, 120);
+  await cache.set(key, settings, 120);
   return settings;
 }
 
-async function updateCalculatorGateSettings(fields) {
+async function updateCalculatorGateSettings(fields, target = 'admin') {
+  await ensureCalculatorRows();
   const sets = [];
-  const params = {};
+  const params = { id: rowId(target) };
 
   if (fields.gateEnabled !== undefined) {
     sets.push('gate_enabled = :gateEnabled');
@@ -115,14 +154,14 @@ async function updateCalculatorGateSettings(fields) {
     params.displayMode = String(fields.displayMode).slice(0, 32);
   }
 
-  if (!sets.length) return getCalculatorGateSettings();
+  if (!sets.length) return getCalculatorGateSettings(target);
 
   await query(
-    `UPDATE calculator_gate_settings SET ${sets.join(', ')} WHERE id = 1`,
+    `UPDATE calculator_gate_settings SET ${sets.join(', ')} WHERE id = :id`,
     params
   );
-  await bustCache();
-  return getCalculatorGateSettings();
+  await bustCache(target);
+  return getCalculatorGateSettings(target);
 }
 
 /** Public config for player app (includes trigger — soft lock only) */

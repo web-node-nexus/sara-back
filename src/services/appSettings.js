@@ -46,6 +46,12 @@ const DEFAULTS = {
     paytm: true,
   },
   withdrawTerms: '',
+  depositGateway: 'imb',
+  depositApiToken: '',
+  depositRedirectUrl: '',
+  withdrawGateway: 'imb',
+  withdrawApiToken: '',
+  withdrawPlayDays: 'Mon,Tue,Wed,Thu,Fri,Sat,Sun',
   bidStatus: true,
   minBid: 5,
   maxBid: 100000,
@@ -76,6 +82,23 @@ function mapPaymentMethods(raw) {
     phonepe: obj.phonepe !== false,
     paytm: obj.paytm !== false,
   };
+}
+
+const GATEWAYS = ['imb', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit'];
+const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+function normalizeGateway(val) {
+  const key = String(val || 'imb').trim().toLowerCase();
+  return GATEWAYS.includes(key) ? key : 'imb';
+}
+
+function normalizePlayDays(val) {
+  const raw = Array.isArray(val) ? val.join(',') : String(val || '');
+  const days = raw
+    .split(',')
+    .map((d) => d.trim())
+    .filter((d) => ALL_DAYS.includes(d));
+  return (days.length ? days : ALL_DAYS).join(',');
 }
 
 function formatTimeVal(val) {
@@ -136,6 +159,12 @@ function mapRow(row) {
     withdrawUpiStatus: row.withdraw_upi_status == null ? true : !!row.withdraw_upi_status,
     withdrawPaymentMethods: mapPaymentMethods(row.withdraw_payment_methods),
     withdrawTerms: row.withdraw_terms || '',
+    depositGateway: normalizeGateway(row.deposit_gateway),
+    depositApiToken: row.deposit_api_token || '',
+    depositRedirectUrl: row.deposit_redirect_url || '',
+    withdrawGateway: normalizeGateway(row.withdraw_gateway),
+    withdrawApiToken: row.withdraw_api_token || '',
+    withdrawPlayDays: normalizePlayDays(row.withdraw_play_days),
     bidStatus: row.bid_status == null ? true : !!row.bid_status,
     minBid: Number(row.min_bid ?? 5),
     maxBid: Number(row.max_bid ?? 100000),
@@ -156,6 +185,25 @@ async function ensureJackpotAutoColumn() {
       `ALTER TABLE app_settings
          ADD COLUMN jackpot_auto_result TINYINT(1) NOT NULL DEFAULT 1`
     );
+  }
+}
+
+async function ensurePaymentSettingColumns() {
+  const columns = [
+    ['deposit_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
+    ['deposit_api_token', 'VARCHAR(255) NULL'],
+    ['deposit_redirect_url', 'VARCHAR(500) NULL'],
+    ['withdraw_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
+    ['withdraw_api_token', 'VARCHAR(255) NULL'],
+    ['withdraw_play_days', `VARCHAR(64) NOT NULL DEFAULT 'Mon,Tue,Wed,Thu,Fri,Sat,Sun'`],
+  ];
+  for (const [name, def] of columns) {
+    try {
+      await query(`SELECT ${name} FROM app_settings LIMIT 1`);
+    } catch (err) {
+      if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+      await query(`ALTER TABLE app_settings ADD COLUMN ${name} ${def}`);
+    }
   }
 }
 
@@ -215,6 +263,11 @@ async function getAppSettings() {
     await ensureHowToPlayColumn();
   } catch (err) {
     console.error('[settings] how_to_play_video_url column:', err.message);
+  }
+  try {
+    await ensurePaymentSettingColumns();
+  } catch (err) {
+    console.error('[settings] payment columns:', err.message);
   }
 
   const rows = await query(`SELECT * FROM app_settings WHERE id = 1 LIMIT 1`);
@@ -320,6 +373,50 @@ async function updateDepositLimits(fields) {
   return getAppSettings();
 }
 
+async function updateDepositGateway(fields) {
+  await ensurePaymentSettingColumns();
+  const current = await getAppSettings();
+  const token =
+    fields.depositApiToken != null && String(fields.depositApiToken).trim()
+      ? String(fields.depositApiToken).trim()
+      : current.depositApiToken || null;
+  await query(
+    `UPDATE app_settings SET
+       deposit_gateway = :gateway,
+       deposit_api_token = :token,
+       deposit_redirect_url = :redirect
+     WHERE id = 1`,
+    {
+      gateway: normalizeGateway(fields.depositGateway),
+      token,
+      redirect: fields.depositRedirectUrl?.trim() || null,
+    }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
+async function updateWithdrawGateway(fields) {
+  await ensurePaymentSettingColumns();
+  const current = await getAppSettings();
+  const token =
+    fields.withdrawApiToken != null && String(fields.withdrawApiToken).trim()
+      ? String(fields.withdrawApiToken).trim()
+      : current.withdrawApiToken || null;
+  await query(
+    `UPDATE app_settings SET
+       withdraw_gateway = :gateway,
+       withdraw_api_token = :token
+     WHERE id = 1`,
+    {
+      gateway: normalizeGateway(fields.withdrawGateway),
+      token,
+    }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
 async function updateMerchant(fields) {
   await query(
     `UPDATE app_settings SET
@@ -375,8 +472,16 @@ function validateDepositAmount(settings, amount) {
 }
 
 async function updateWithdrawSettings(fields) {
+  await ensurePaymentSettingColumns();
   const min = Math.max(1, Number(fields.withdrawMinAmount) || 1);
   const max = Math.max(min, Number(fields.withdrawMaxAmount) || min);
+  let playDays;
+  if (fields.withdrawPlayDays != null) {
+    playDays = normalizePlayDays(fields.withdrawPlayDays);
+  } else {
+    const current = await getAppSettings();
+    playDays = current.withdrawPlayDays;
+  }
   await query(
     `UPDATE app_settings SET
        withdraw_status = :status,
@@ -387,7 +492,8 @@ async function updateWithdrawSettings(fields) {
        withdraw_close_time = :closeTime,
        withdraw_instruction = :instruction,
        withdraw_close_text = :closeText,
-       withdraw_upi_status = :upiStatus
+       withdraw_upi_status = :upiStatus,
+       withdraw_play_days = :playDays
      WHERE id = 1`,
     {
       status: fields.withdrawStatus ? 1 : 0,
@@ -399,10 +505,22 @@ async function updateWithdrawSettings(fields) {
       instruction: fields.withdrawInstruction?.trim() || null,
       closeText: fields.withdrawCloseText?.trim() || null,
       upiStatus: fields.withdrawUpiStatus ? 1 : 0,
+      playDays,
     }
   );
   await invalidateCache();
   return getAppSettings();
+}
+
+function istDayKey(date = new Date()) {
+  const { todayStrIST } = require('../utils/istTime');
+  const [year, month, day] = todayStrIST(date).split('-').map(Number);
+  return ALL_DAYS[(new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 6) % 7];
+}
+
+function isWithdrawDayOpen(settings, now = new Date()) {
+  const days = normalizePlayDays(settings.withdrawPlayDays).split(',');
+  return days.includes(istDayKey(now));
 }
 
 async function updateWithdrawPaymentMethods(methods) {
@@ -434,7 +552,6 @@ function isWithdrawTimeOpen(settings, now = new Date()) {
 
 function withdrawPublicConfig(settings) {
   return {
-    status: settings.withdrawStatus,
     allowedPerDay: settings.withdrawAllowedPerDay,
     minAmount: settings.withdrawMinAmount,
     maxAmount: settings.withdrawMaxAmount,
@@ -445,7 +562,13 @@ function withdrawPublicConfig(settings) {
     upiStatus: settings.withdrawUpiStatus,
     paymentMethods: settings.withdrawPaymentMethods,
     terms: settings.withdrawTerms,
-    isOpenNow: settings.withdrawStatus && isWithdrawTimeOpen(settings),
+    playDays: normalizePlayDays(settings.withdrawPlayDays).split(','),
+    status: settings.withdrawStatus && isWithdrawDayOpen(settings),
+    masterStatus: settings.withdrawStatus,
+    isOpenNow:
+      settings.withdrawStatus &&
+      isWithdrawDayOpen(settings) &&
+      isWithdrawTimeOpen(settings),
   };
 }
 
@@ -466,7 +589,7 @@ async function validateWithdrawRequest(settings, input, userId) {
   const closeMsg =
     settings.withdrawCloseText || 'Cannot withdraw at this time';
 
-  if (!settings.withdrawStatus) {
+  if (!settings.withdrawStatus || !isWithdrawDayOpen(settings)) {
     return { ok: false, message: closeMsg, code: 'WITHDRAW_DISABLED' };
   }
   if (!isWithdrawTimeOpen(settings)) {
@@ -678,6 +801,8 @@ module.exports = {
   updateDepositAuto,
   updateDepositLimits,
   updateMerchant,
+  updateDepositGateway,
+  updateWithdrawGateway,
   updateOfflinePayment,
   updateWithdrawSettings,
   updateWithdrawPaymentMethods,
@@ -693,7 +818,9 @@ module.exports = {
   bidPublicConfig,
   countUserWithdrawsToday,
   isWithdrawTimeOpen,
+  isWithdrawDayOpen,
   withdrawPublicConfig,
+  GATEWAYS,
   mapPaymentMethods,
   invalidateCache,
   isDisawarMarket,

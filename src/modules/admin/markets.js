@@ -8,6 +8,11 @@ const {
   previewMarketResult,
   reverseMarketResult,
 } = require('../../services/declareResult');
+const {
+  uploadMarketChart,
+  copyMarketChart,
+  listMarketChart,
+} = require('../../services/marketCharts');
 
 const router = express.Router();
 
@@ -183,6 +188,84 @@ router.patch(
       res.json({ ok: true, market: mapRow(updated[0]) });
     } catch (err) {
       next(err);
+    }
+  }
+);
+
+function sendChartError(err, res, next) {
+  if (err.status) {
+    return res.status(err.status).json({
+      ok: false,
+      error: err.code || 'CHART_ERROR',
+      message: err.message,
+    });
+  }
+  return next(err);
+}
+
+/** Chart history for one main market. Does not settle bids. */
+router.get(
+  '/:id/chart',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const items = await listMarketChart(String(req.params.id), req.query.limit);
+      res.json({ ok: true, marketId: String(req.params.id), items });
+    } catch (err) {
+      sendChartError(err, res, next);
+    }
+  }
+);
+
+router.post(
+  '/:id/chart',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          text: z.string().max(80000).optional(),
+          rows: z
+            .array(
+              z.object({
+                date: z.string().min(8).max(12),
+                result: z.string().min(3).max(40),
+              })
+            )
+            .max(800)
+            .optional(),
+        })
+        .parse(req.body || {});
+      const out = await uploadMarketChart({
+        marketId: String(req.params.id),
+        rows: body.rows,
+        text: body.text,
+      });
+      res.json(out);
+    } catch (err) {
+      sendChartError(err, res, next);
+    }
+  }
+);
+
+router.post(
+  '/:id/chart/copy',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({ sourceMarketId: z.string().min(2).max(40) })
+        .parse(req.body || {});
+      const out = await copyMarketChart({
+        targetId: String(req.params.id),
+        sourceId: body.sourceMarketId,
+      });
+      res.json(out);
+    } catch (err) {
+      sendChartError(err, res, next);
     }
   }
 );
@@ -370,12 +453,7 @@ router.delete(
       if (!rows[0]) {
         return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
       }
-      if (rows[0].source === 'scrape') {
-        // Soft-delete scrape markets so scraper can revive; don't hard delete
-        await query(`UPDATE markets SET is_active = 0 WHERE id = :id`, { id });
-      } else {
-        await query(`DELETE FROM markets WHERE id = :id`, { id });
-      }
+      await query(`DELETE FROM markets WHERE id = :id`, { id });
       await bustCache();
       res.json({ ok: true, deleted: true, id });
     } catch (err) {

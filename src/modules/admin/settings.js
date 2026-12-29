@@ -14,8 +14,10 @@ const {
   updateDepositAuto,
   updateDepositLimits,
   updateMerchant,
+  updateDepositGateway,
   updateOfflinePayment,
   updateWithdrawSettings,
+  updateWithdrawGateway,
   updateWithdrawPaymentMethods,
   updateWithdrawTerms,
   updateBidSettings,
@@ -222,6 +224,27 @@ router.patch(
 );
 
 router.patch(
+  '/deposit/gateway',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          depositGateway: z.enum(['imb', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit']),
+          depositApiToken: z.string().max(255).optional(),
+          depositRedirectUrl: z.string().max(500).optional(),
+        })
+        .parse(req.body);
+      const settings = await updateDepositGateway(body);
+      res.json({ ok: true, settings, message: 'Payment gateway updated' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
   '/deposit/offline',
   requireAuth,
   requireRole('admin'),
@@ -261,10 +284,31 @@ router.patch(
           withdrawInstruction: z.string().max(4000).optional(),
           withdrawCloseText: z.string().max(255).optional(),
           withdrawUpiStatus: z.boolean(),
+          withdrawPlayDays: z.array(z.enum(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'])).optional(),
         })
         .parse(req.body);
       const settings = await updateWithdrawSettings(body);
       res.json({ ok: true, settings, message: 'Withdrawal settings updated' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/withdraw/gateway',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          withdrawGateway: z.enum(['imb', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit']),
+          withdrawApiToken: z.string().max(255).optional(),
+        })
+        .parse(req.body);
+      const settings = await updateWithdrawGateway(body);
+      res.json({ ok: true, settings, message: 'Payout gateway updated' });
     } catch (err) {
       next(err);
     }
@@ -337,14 +381,19 @@ router.patch(
   }
 );
 
+function calculatorTarget(value) {
+  return String(value || '').toLowerCase() === 'provider' ? 'provider' : 'admin';
+}
+
 router.get(
   '/calculator',
   requireAuth,
   requireRole('admin'),
-  async (_req, res, next) => {
+  async (req, res, next) => {
     try {
-      const settings = await getCalculatorGateSettings();
-      res.json({ ok: true, settings });
+      const target = calculatorTarget(req.query.target);
+      const settings = await getCalculatorGateSettings(target);
+      res.json({ ok: true, settings, target });
     } catch (err) {
       next(err);
     }
@@ -372,10 +421,12 @@ router.patch(
           superadminOnly: z.boolean().optional(),
           visualTheme: z.enum(['neon', 'classic', 'dark']).optional(),
           displayMode: z.enum(['fullscreen', 'modal']).optional(),
+          target: z.enum(['admin', 'provider']).optional(),
         })
         .parse(req.body);
-      const settings = await updateCalculatorGateSettings(body);
-      res.json({ ok: true, settings, message: 'Calculator settings saved' });
+      const target = calculatorTarget(body.target);
+      const settings = await updateCalculatorGateSettings(body, target);
+      res.json({ ok: true, settings, target, message: 'Calculator settings saved' });
     } catch (err) {
       next(err);
     }
