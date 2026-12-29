@@ -281,7 +281,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
        FROM markets
        WHERE (:q = '' OR name LIKE CONCAT('%', :q, '%') OR id LIKE CONCAT('%', :q, '%'))
        ORDER BY open_time IS NULL, open_time ASC, name ASC
-       LIMIT 200`,
+       LIMIT 500`,
       { q }
     );
     res.json({ ok: true, items: rows.map(mapRow) });

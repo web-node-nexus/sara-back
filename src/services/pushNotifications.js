@@ -506,6 +506,7 @@ async function notifyResultToAllPlayers({
 }) {
   const resolvedKind = detectResultKind({ kind, marketId, marketName });
   if (!(await isKindEnabled(resolvedKind))) {
+    console.warn(`[fcm] result push skipped — ${resolvedKind} notifications disabled`);
     return { sent: 0, skipped: 'disabled' };
   }
   const name = String(marketName || marketId || 'Game').trim();
@@ -535,7 +536,10 @@ async function notifyResultToAllPlayers({
        AND COALESCE(u.notifications_enabled, 1) = 1`
   );
   const tokens = rows.map((r) => r.token).filter(Boolean);
-  if (!tokens.length) return { sent: 0, skipped: 'no_tokens' };
+  if (!tokens.length) {
+    console.warn(`[fcm] result push skipped — no player tokens for ${name}`);
+    return { sent: 0, skipped: 'no_tokens' };
+  }
 
   const kindLabel =
     resolvedKind === 'starline'

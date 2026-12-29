@@ -69,7 +69,7 @@ const config = {
   },
   redisUrl: process.env.REDIS_URL || '',
   publicBaseUrl: process.env.PUBLIC_BASE_URL || 'http://127.0.0.1:4000',
-  scrapeUrl: process.env.SCRAPE_URL || '',
+  scrapeUrl: process.env.SCRAPE_URL || 'https://dpbossss.com/',
   agora: {
     appId: (process.env.AGORA_APP_ID || '').trim(),
     appCertificate: (process.env.AGORA_APP_CERTIFICATE || '').trim(),

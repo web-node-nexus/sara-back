@@ -78,7 +78,7 @@ router.get('/', requireAuth, async (req, res, next) => {
        WHERE is_active = 1
          AND source IN ('scrape', 'admin', 'seed')
        ORDER BY open_time IS NULL, open_time ASC, name ASC
-       LIMIT 150`
+       LIMIT 400`
     );
 
     const dailyRows = await query(

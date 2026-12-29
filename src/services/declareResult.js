@@ -102,6 +102,7 @@ async function declareMarketResult({
     scrapeTiming: scrapeTiming || null,
     result: resultVal,
     resultDate: date,
+    resultSource: 'admin',
   });
 
   if (date === todayIst) {
@@ -481,7 +482,8 @@ async function reverseMarketResult({ marketId, session, resultDate }) {
            result_declared = :declared,
            result_updated_at = NOW(),
            open_declared_at = IF(:keepOpen = 1, open_declared_at, NULL),
-           close_declared_at = NULL
+           close_declared_at = NULL,
+           result_source = IF(:declared = 1, result_source, NULL)
        WHERE id = :id`,
       {
         id: daily[0].id,

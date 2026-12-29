@@ -56,6 +56,7 @@ async function declareJackpotResult({ slotId, result, resultDate }) {
     closeTime,
     result: jodi,
     resultDate: date,
+    resultSource: 'admin',
   });
 
   let settle = null;

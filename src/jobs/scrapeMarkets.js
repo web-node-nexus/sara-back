@@ -1,12 +1,14 @@
 /**
- * Market scraper job
+ * Market scraper job — https://dpbossss.com/
  *
- * - Matches website rows to markets already in the app by name
- * - Writes only the result (and daily history) for a name match
- * - Never inserts a new market from the website
- * - Never overwrites admin play ON/OFF or open/close times
+ * - Inserts new markets from the website with source='scrape'
+ * - Leaves admin-created markets as source='admin'
+ * - Matches by name so the same market is never duplicated
+ * - First scrape of a game day inserts market_daily; later scrapes reuse that row
+ * - When a real result appears, updates the same daily row and live market result
+ * - Sends a result push only when a result is newly declared or changes
  *
- * Target URL: env SCRAPE_URL
+ * Target URL: env SCRAPE_URL (defaults to https://dpbossss.com/)
  */
 
 const cron = require('node-cron');
@@ -15,7 +17,13 @@ const cheerio = require('cheerio');
 const { query } = require('../config/db');
 const cache = require('../config/redis');
 const { config } = require('../config/env');
-const { upsertMarketDaily, isDeclaredResult } = require('../services/marketDaily');
+const {
+  upsertMarketDaily,
+  clearScrapeDailyResult,
+  isDeclaredResult,
+  normalizeResult,
+  ensureDeclareColumns,
+} = require('../services/marketDaily');
 const {
   marketGameDateString,
   marketGameDateForMarket,
@@ -32,6 +40,9 @@ const {
   getAppSettings,
   canAutoResultForMarket,
 } = require('../services/appSettings');
+
+const DEFAULT_SCRAPE_URL = 'https://dpbossss.com/';
+const ALL_PLAY_DAYS = 'Mon,Tue,Wed,Thu,Fri,Sat,Sun';
 
 /** Optional preferred ids for known names */
 const MARKET_ID_MAP = {
@@ -56,16 +67,18 @@ const MARKET_ID_MAP = {
   'main bazar': 'main-bazar',
   'lucknow morning': 'lucknow-morning',
   'ratan day': 'ratan-day',
-  'ratan khatri': 'ratan-day',
-  ratan: 'ratan-day',
   'worli mumbai night': 'worli-mumbai-night',
   'time night': 'time-night',
-  'night time bazar': 'time-night',
-  'time bazar night': 'time-night',
   'kalyan evening': 'kalyan-evening',
-  'rajdhani morning': 'rajdhani-day',
-  'rajdhani morning main': 'rajdhani-day',
 };
+
+let scrapeRunning = false;
+/** First successful scrape after boot stores already-live results without a push flood. */
+let scrapeBootstrapped = false;
+
+function scrapeTargetUrl() {
+  return String(config.scrapeUrl || DEFAULT_SCRAPE_URL).trim() || DEFAULT_SCRAPE_URL;
+}
 
 function normalize(name) {
   return String(name || '')
@@ -76,14 +89,32 @@ function normalize(name) {
     .trim();
 }
 
+function cleanMarketName(name) {
+  return String(name || '')
+    .replace(/\[.*?\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function slugify(name) {
   const s = normalize(name).replace(/\s+/g, '-').replace(/-+/g, '-');
   return (s || `m-${Date.now()}`).slice(0, 40);
 }
 
-function resolveMarketId(scrapedName) {
-  const key = normalize(scrapedName);
-  return MARKET_ID_MAP[key] || slugify(scrapedName);
+function isJunkMarket(name, result) {
+  const key = normalize(name);
+  if (!key || key.length < 2) return true;
+  if (/\b(add your|email us|contact us)\b/.test(key)) return true;
+  const raw = String(result || '').trim().toLowerCase();
+  if (raw && !/\d/.test(raw) && /(contact us|email us|wait)/.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
+function playDaysForMarket(name) {
+  if (/\bsunday\b/.test(normalize(name))) return 'Sun';
+  return ALL_PLAY_DAYS;
 }
 
 /** Parse "10:00 AM" / "22:30" → { h, m } */
@@ -107,7 +138,7 @@ function toSqlTime(clock) {
 
 /**
  * Extract open/close from scrape timing text, e.g.
- * "Open : 10:00 AM Close : 11:30 AM"
+ * "11:59 AM  12:59 PM" or "Open : 10:00 AM Close : 11:30 AM"
  */
 function parseOpenClose(timing) {
   const text = String(timing || '');
@@ -135,12 +166,16 @@ function extractWithCheerio(html) {
     .children('div')
     .each((_, el) => {
       const $el = $(el);
-      const market =
-        $el.children('h4').first().text().trim() ||
-        $el.find('h4').first().text().trim();
-      const result =
-        $el.children('span').first().text().trim() ||
-        $el.find('span').first().text().trim();
+      const market = cleanMarketName(
+        $el.children('h4').first().text() || $el.find('h4').first().text()
+      );
+      const result = (
+        $el.children('span').first().text() ||
+        $el.find('span').first().text() ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
       const timing = (
         $el.children('p').first().text() ||
         $el.find('p').first().text() ||
@@ -149,7 +184,7 @@ function extractWithCheerio(html) {
         .replace(/\s+/g, ' ')
         .trim();
 
-      if (market && result) {
+      if (market) {
         markets.push({ market, result, timing: timing || null });
       }
     });
@@ -160,56 +195,81 @@ function extractWithCheerio(html) {
 function extractWithRegex(html) {
   const markets = [];
   const blockRe =
-    /<h4[^>]*>([^<]+)<\/h4>\s*<span[^>]*>\s*([^<]+?)\s*<\/span>\s*(?:<p[^>]*>\s*([\s\S]*?)\s*<\/p>)?/gi;
+    /<h4[^>]*>([^<]+)<\/h4>\s*<span[^>]*>\s*([^<]*?)\s*<\/span>\s*(?:<p[^>]*>\s*([\s\S]*?)\s*<\/p>)?/gi;
 
   let m;
   while ((m = blockRe.exec(html)) !== null) {
-    const market = m[1].replace(/\s+/g, ' ').trim();
+    const market = cleanMarketName(m[1]);
     const result = m[2].replace(/\s+/g, ' ').trim();
     const timing = m[3]
       ? m[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
       : null;
 
-    if (!market || !result) continue;
-    if (/^\d/.test(result) || /loading/i.test(result) || /\*/.test(result)) {
-      markets.push({ market, result, timing });
-    }
+    if (!market) continue;
+    markets.push({ market, result, timing });
   }
 
   return markets;
 }
 
-function normalizeResult(result) {
-  return String(result || '')
-    .replace(/\s+/g, '')
-    .replace(/–/g, '-')
-    .toLowerCase();
+function resultsLookSame(a, b) {
+  const left = normalizeResult(a);
+  const right = normalizeResult(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const pa = parseMatkaResult(a);
+  const pb = parseMatkaResult(b);
+  if (!pa.hasOpen || !pb.hasOpen) return false;
+  if (pa.openPana !== pb.openPana || pa.openDigit !== pb.openDigit) return false;
+  if (!pa.hasClose || !pb.hasClose) return true;
+  return pa.closePana === pb.closePana && pa.closeDigit === pb.closeDigit;
 }
 
-/** Yesterday's full result still on the scrape site after midnight reset. */
+function dedupeScrapedRows(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows || []) {
+    const market = cleanMarketName(row.market);
+    if (isJunkMarket(market, row.result)) continue;
+    const key = normalize(market);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      market,
+      result: String(row.result || '').trim(),
+      timing: row.timing || null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Website sometimes still shows the last 1-2 days' result.
+ * If scraped text matches those saved results, treat it as stale and keep blank.
+ */
 async function isStalePreviousDayResult(marketId, scrapedResult, gameDate) {
   if (!isDeclaredResult(scrapedResult)) return false;
-  const parsed = parseMatkaResult(scrapedResult);
-  if (!parsed.hasClose) return false;
 
-  const today = await query(
-    `SELECT result, result_declared AS declared
+  const prevDates = [shiftIstDate(gameDate, -1), shiftIstDate(gameDate, -2)];
+  const prev = await query(
+    `SELECT result FROM market_daily
+     WHERE market_id = :id
+       AND result_declared = 1
+       AND result_date IN (:d1, :d2)`,
+    { id: marketId, d1: prevDates[0], d2: prevDates[1] }
+  );
+  return (prev || []).some((row) => resultsLookSame(row.result, scrapedResult));
+}
+
+async function loadTodayDaily(marketId, gameDate) {
+  const rows = await query(
+    `SELECT result, result_declared AS declared, result_source AS resultSource
      FROM market_daily
      WHERE market_id = :id AND result_date = :date
      LIMIT 1`,
     { id: marketId, date: gameDate }
   );
-  if (Number(today[0]?.declared) === 1) return false;
-
-  const prevDate = shiftIstDate(gameDate, -1);
-  const prev = await query(
-    `SELECT result FROM market_daily
-     WHERE market_id = :id AND result_date = :date AND result_declared = 1
-     LIMIT 1`,
-    { id: marketId, date: prevDate }
-  );
-  if (!prev[0]?.result) return false;
-  return normalizeResult(prev[0].result) === normalizeResult(scrapedResult);
+  return rows[0] || null;
 }
 
 async function loadAppMarkets() {
@@ -222,52 +282,183 @@ async function loadAppMarkets() {
   );
 }
 
+function indexMarketsByName(markets) {
+  const map = new Map();
+  for (const market of markets || []) {
+    const key = normalize(market.name);
+    if (!key) continue;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, market);
+      continue;
+    }
+    // Prefer admin, then seed, then scrape when two rows share a name.
+    const rank = { admin: 3, seed: 2, scrape: 1 };
+    if ((rank[market.source] || 0) > (rank[existing.source] || 0)) {
+      map.set(key, market);
+    }
+  }
+  return map;
+}
+
 function findMarketByName(markets, scrapedName) {
   const key = normalize(scrapedName);
   if (!key) return null;
+  if (markets instanceof Map) return markets.get(key) || null;
   return (markets || []).find((m) => normalize(m.name) === key) || null;
+}
+
+async function marketIdTaken(id) {
+  const rows = await query(`SELECT id FROM markets WHERE id = :id LIMIT 1`, {
+    id,
+  });
+  return !!rows[0];
+}
+
+async function allocateScrapeId(name) {
+  const preferred = MARKET_ID_MAP[normalize(name)];
+  const base = (preferred || slugify(name)).slice(0, 40);
+  if (!(await marketIdTaken(base))) return base;
+
+  for (let i = 2; i < 80; i += 1) {
+    const suffix = `-${i}`;
+    const id = `${base.slice(0, Math.max(1, 40 - suffix.length))}${suffix}`;
+    if (!(await marketIdTaken(id))) return id;
+  }
+  return `s-${Date.now()}`.slice(0, 40);
+}
+
+async function insertScrapedMarket(row, sortOrder) {
+  const name = cleanMarketName(row.market).toUpperCase();
+  const { openTime, closeTime } = parseOpenClose(row.timing);
+  const id = await allocateScrapeId(name);
+  const openSql = openTime || '10:00:00';
+  const closeSql = closeTime || '23:00:00';
+
+  await query(
+    `INSERT INTO markets
+      (id, name, open_time, close_time, is_active, source, sort_order, play_days)
+     VALUES
+      (:id, :name, :openTime, :closeTime, 1, 'scrape', :sort, :playDays)`,
+    {
+      id,
+      name,
+      openTime: openSql,
+      closeTime: closeSql,
+      sort: sortOrder,
+      playDays: playDaysForMarket(name),
+    }
+  );
+
+  return {
+    id,
+    name,
+    source: 'scrape',
+    openTime: openSql,
+    closeTime: closeSql,
+  };
+}
+
+async function ensureDailyHistoryForMarket(market) {
+  const openSql = market.openTime || '10:00:00';
+  const closeSql = market.closeTime || '23:00:00';
+  const marketDate = marketGameDateForMarket(openSql, closeSql);
+  return upsertMarketDaily({
+    marketId: market.id,
+    marketName: market.name,
+    openTime: market.openTime || null,
+    closeTime: market.closeTime || null,
+    scrapeTiming: null,
+    result: null,
+    resultDate: marketDate,
+    resultSource: 'scrape',
+  });
 }
 
 async function applyScrapedRows(rows) {
   const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
   const todayIst = marketGameDateString();
+  await ensureDeclareColumns();
   const appSettings = await getAppSettings();
-  const dbMarkets = await loadAppMarkets();
+  let dbMarkets = await loadAppMarkets();
+  let byName = indexMarketsByName(dbMarkets);
   let matched = 0;
-  let skipped = 0;
+  let inserted = 0;
   let dailyUpserts = 0;
+  let notified = 0;
+  const seenIds = new Set();
 
-  for (const row of rows) {
-    const market = findMarketByName(dbMarkets, row.market);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    let market = findMarketByName(byName, row.market);
+
     if (!market) {
-      skipped += 1;
-      continue;
+      try {
+        market = await insertScrapedMarket(row, 100 + i);
+        dbMarkets.push(market);
+        byName.set(normalize(market.name), market);
+        inserted += 1;
+        console.log(`[scraper] New market saved: ${market.name} (${market.id})`);
+      } catch (insertErr) {
+        console.error(
+          `[scraper] Insert failed for ${row.market}:`,
+          insertErr.message
+        );
+        dbMarkets = await loadAppMarkets();
+        byName = indexMarketsByName(dbMarkets);
+        market = findMarketByName(byName, row.market);
+        if (!market) continue;
+      }
     }
 
     const id = market.id;
+    seenIds.add(id);
     const resultVal = (row.result || '').trim() || null;
     const allowAutoResult = canAutoResultForMarket(appSettings, market.name, id);
-    const openSql = market.openTime || '10:00:00';
-    const closeSql = market.closeTime || '23:00:00';
+    const scrapedTimes = parseOpenClose(row.timing);
+    const openSql =
+      market.source === 'scrape'
+        ? scrapedTimes.openTime || market.openTime || '10:00:00'
+        : market.openTime || scrapedTimes.openTime || '10:00:00';
+    const closeSql =
+      market.source === 'scrape'
+        ? scrapedTimes.closeTime || market.closeTime || '23:00:00'
+        : market.closeTime || scrapedTimes.closeTime || '23:00:00';
     const marketDate = marketGameDateForMarket(openSql, closeSql);
+    const todayDaily = await loadTodayDaily(id, marketDate);
+    const adminDeclared =
+      Number(todayDaily?.declared) === 1 &&
+      String(todayDaily?.resultSource || '') === 'admin';
     const stale = allowAutoResult
       ? await isStalePreviousDayResult(id, resultVal, marketDate)
       : false;
-    const effectiveResult = allowAutoResult && !stale ? resultVal : null;
+    const effectiveResult =
+      allowAutoResult && !stale && !adminDeclared ? resultVal : null;
 
     try {
+      if (stale && !adminDeclared) {
+        await clearScrapeDailyResult({ marketId: id, resultDate: marketDate });
+        console.log(
+          `[scraper] Stale previous result ignored for ${market.name}: ${resultVal}`
+        );
+      }
+
       const dailyOut = await upsertMarketDaily({
         marketId: id,
         marketName: market.name,
-        openTime: market.openTime || null,
-        closeTime: market.closeTime || null,
+        openTime: openSql,
+        closeTime: closeSql,
         scrapeTiming: row.timing || null,
         result: effectiveResult,
         resultDate: marketDate,
+        resultSource: 'scrape',
       });
       dailyUpserts += 1;
 
-      if (dailyOut?.shouldNotify && dailyOut.result) {
+      const catchUpInsert =
+        !scrapeBootstrapped && dailyOut?.action === 'insert';
+      if (dailyOut?.shouldNotify && dailyOut.result && !catchUpInsert) {
+        notified += 1;
         notifyResultToAllPlayersAsync({
           kind: detectResultKind({
             marketId: id,
@@ -278,6 +469,10 @@ async function applyScrapedRows(rows) {
           result: dailyOut.result,
           resultDate: dailyOut.resultDate || marketDate,
         });
+      } else if (catchUpInsert && dailyOut?.shouldNotify) {
+        console.log(
+          `[scraper] Catch-up save ${market.name}=${dailyOut.result} — push skipped on first run`
+        );
       }
 
       if (dailyOut?.declared && dailyOut.result) {
@@ -293,7 +488,19 @@ async function applyScrapedRows(rows) {
         }
       }
 
-      if (effectiveResult || row.timing || stale) {
+      if (dailyOut?.adminLocked || adminDeclared) {
+        await query(
+          `UPDATE markets
+           SET result = COALESCE(:result, result),
+               scrape_timing = COALESCE(:timing, scrape_timing)
+           WHERE id = :id`,
+          {
+            id,
+            result: dailyOut?.result || todayDaily?.result || null,
+            timing: row.timing || null,
+          }
+        );
+      } else if (effectiveResult || row.timing || stale) {
         await query(
           `UPDATE markets
            SET result = IF(:stale = 1, NULL, COALESCE(:result, result)),
@@ -302,7 +509,7 @@ async function applyScrapedRows(rows) {
            WHERE id = :id`,
           {
             id,
-            result: effectiveResult,
+            result: dailyOut?.result || effectiveResult,
             timing: row.timing || null,
             now,
             stale: stale ? 1 : 0,
@@ -315,73 +522,92 @@ async function applyScrapedRows(rows) {
     }
   }
 
+  // Admin / seed markets that are not on the scrape site still get today's history row.
+  const latestMarkets = await loadAppMarkets();
+  for (const market of latestMarkets) {
+    if (seenIds.has(market.id)) continue;
+    try {
+      await ensureDailyHistoryForMarket(market);
+      dailyUpserts += 1;
+    } catch (err) {
+      console.error(
+        `[scraper] Daily history failed for ${market.id}:`,
+        err.message
+      );
+    }
+  }
+
   await cache.del('markets:v3');
   console.log(
-    `[scraper] Done — matched ${matched}/${rows.length}, skipped ${skipped} unmatched, daily ${dailyUpserts} (${todayIst}) @ ${now}`
+    `[scraper] Done — matched ${matched}/${rows.length}, inserted ${inserted}, daily ${dailyUpserts}, notify ${notified} (${todayIst}) @ ${now}`
   );
-  return { matched, skipped, dailyUpserts };
+  return { matched, inserted, dailyUpserts, notified };
 }
 
 async function scrapeAndStore() {
-  try {
-    await resetLiveMarketsIfDue();
-  } catch (err) {
-    console.error('[scraper] Reset check failed:', err.message);
-  }
-
-  const url = config.scrapeUrl;
-  if (!url) {
-    console.warn('[scraper] SCRAPE_URL not set — skipping run');
+  if (scrapeRunning) {
+    console.warn('[scraper] Previous run still in progress — skip');
     return;
   }
-
-  let html;
+  scrapeRunning = true;
   try {
-    const { data, status } = await axios.get(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Cache-Control': 'no-cache',
-      },
-      timeout: 20000,
-      maxRedirects: 5,
-      responseType: 'text',
-      transformResponse: [(d) => d],
-    });
-
-    if (typeof data !== 'string' || data.length < 500) {
-      throw new Error(`Unexpected response (status ${status}, len ${data?.length})`);
+    try {
+      await resetLiveMarketsIfDue();
+    } catch (err) {
+      console.error('[scraper] Reset check failed:', err.message);
     }
 
-    if (/just a moment|cf-browser-verification|attention required/i.test(data)) {
-      throw new Error('Blocked by Cloudflare — try puppeteer fallback or different URL');
+    const url = scrapeTargetUrl();
+    let html;
+    try {
+      const { data, status } = await axios.get(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Cache-Control': 'no-cache',
+        },
+        timeout: 20000,
+        maxRedirects: 5,
+        responseType: 'text',
+        transformResponse: [(d) => d],
+      });
+
+      if (typeof data !== 'string' || data.length < 500) {
+        throw new Error(
+          `Unexpected response (status ${status}, len ${data?.length})`
+        );
+      }
+
+      if (/just a moment|cf-browser-verification|attention required/i.test(data)) {
+        throw new Error(
+          'Blocked by Cloudflare — try puppeteer fallback or different URL'
+        );
+      }
+
+      html = data;
+    } catch (err) {
+      console.error('[scraper] Fetch failed:', err.message);
+      return;
     }
 
-    html = data;
-  } catch (err) {
-    console.error('[scraper] Fetch failed:', err.message);
-    return;
+    let rows = extractWithCheerio(html);
+    if (!rows.length) rows = extractWithRegex(html);
+    rows = dedupeScrapedRows(rows);
+
+    if (!rows.length) {
+      console.warn('[scraper] No market rows found in HTML');
+      return;
+    }
+
+    console.log(`[scraper] Parsed ${rows.length} markets from ${url}`);
+    await applyScrapedRows(rows);
+    scrapeBootstrapped = true;
+  } finally {
+    scrapeRunning = false;
   }
-
-  let rows = extractWithCheerio(html);
-  if (!rows.length) rows = extractWithRegex(html);
-
-  const seen = new Set();
-  rows = rows.filter((r) => {
-    const k = normalize(r.market);
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-
-  if (!rows.length) {
-    console.warn('[scraper] No market rows found in HTML');
-    return;
-  }
-
-  await applyScrapedRows(rows);
 }
 
 function startScrapeJob() {
@@ -395,7 +621,9 @@ function startScrapeJob() {
     );
   });
 
-  console.log('[scraper] Scheduled: every 2 minutes (markets from scrape)');
+  console.log(
+    `[scraper] Scheduled: every 2 minutes from ${scrapeTargetUrl()}`
+  );
 }
 
 module.exports = {
@@ -404,4 +632,9 @@ module.exports = {
   applyScrapedRows,
   findMarketByName,
   normalize,
+  extractWithCheerio,
+  extractWithRegex,
+  dedupeScrapedRows,
+  parseOpenClose,
+  DEFAULT_SCRAPE_URL,
 };

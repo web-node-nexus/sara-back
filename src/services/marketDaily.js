@@ -23,7 +23,7 @@ async function ensureDeclareColumns() {
      FROM INFORMATION_SCHEMA.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()
        AND TABLE_NAME = 'market_daily'
-       AND COLUMN_NAME IN ('open_declared_at', 'close_declared_at')`
+       AND COLUMN_NAME IN ('open_declared_at', 'close_declared_at', 'result_source')`
   );
   const names = new Set((cols || []).map((c) => c.name));
   if (!names.has('open_declared_at')) {
@@ -36,6 +36,12 @@ async function ensureDeclareColumns() {
     await query(
       `ALTER TABLE market_daily
        ADD COLUMN close_declared_at DATETIME NULL AFTER open_declared_at`
+    );
+  }
+  if (!names.has('result_source')) {
+    await query(
+      `ALTER TABLE market_daily
+       ADD COLUMN result_source ENUM('scrape','admin') NULL DEFAULT NULL AFTER result_declared`
     );
   }
   declareColsReady = true;
@@ -68,6 +74,22 @@ function isDeclaredResult(result) {
   return false;
 }
 
+function normalizeResultSource(source) {
+  return source === 'admin' ? 'admin' : source === 'scrape' ? 'scrape' : null;
+}
+
+function isOpenToCloseProgression(existing, incoming) {
+  const prev = parseMatkaResult(existing);
+  const next = parseMatkaResult(incoming);
+  return (
+    !!prev.hasOpen &&
+    !prev.hasClose &&
+    !!next.hasClose &&
+    prev.openPana === next.openPana &&
+    prev.openDigit === next.openDigit
+  );
+}
+
 async function upsertMarketDaily({
   marketId,
   marketName,
@@ -77,6 +99,7 @@ async function upsertMarketDaily({
   result,
   now = new Date(),
   resultDate: dateOverride,
+  resultSource,
 }) {
   await ensureDeclareColumns();
   const resultDate =
@@ -87,9 +110,10 @@ async function upsertMarketDaily({
   const resultVal = (result || '').trim() || null;
   const declared = isDeclaredResult(resultVal) ? 1 : 0;
   const parsed = parseMatkaResult(resultVal);
+  const incomingSource = normalizeResultSource(resultSource);
 
   const existing = await query(
-    `SELECT id, result, result_declared, open_declared_at, close_declared_at
+    `SELECT id, result, result_declared, result_source, open_declared_at, close_declared_at
      FROM market_daily
      WHERE market_id = :marketId AND result_date = :resultDate
      LIMIT 1`,
@@ -100,11 +124,11 @@ async function upsertMarketDaily({
     await query(
       `INSERT INTO market_daily
         (market_id, market_name, result_date, open_time, close_time,
-         scrape_timing, result, result_declared, first_seen_at, last_seen_at,
+         scrape_timing, result, result_declared, result_source, first_seen_at, last_seen_at,
          result_updated_at, open_declared_at, close_declared_at)
        VALUES
         (:marketId, :marketName, :resultDate, :openTime, :closeTime,
-         :scrapeTiming, :result, :declared, :now, :now,
+         :scrapeTiming, :result, :declared, :resultSource, :now, :now,
          IF(:declared = 1, :now, NULL),
          IF(:declared = 1 AND :hasOpen = 1, :now, NULL),
          IF(:declared = 1 AND :hasClose = 1, :now, NULL))`,
@@ -117,6 +141,7 @@ async function upsertMarketDaily({
         scrapeTiming: scrapeTiming || null,
         result: resultVal,
         declared,
+        resultSource: declared ? incomingSource : null,
         now: nowSql,
         hasOpen: parsed.hasOpen ? 1 : 0,
         hasClose: parsed.hasClose ? 1 : 0,
@@ -129,6 +154,7 @@ async function upsertMarketDaily({
       resultChanged: !!declared,
       shouldNotify: !!declared,
       result: resultVal,
+      resultSource: declared ? incomingSource : null,
       marketName: marketName.trim(),
       marketId,
     };
@@ -136,12 +162,27 @@ async function upsertMarketDaily({
 
   const row = existing[0];
   const alreadyDeclared = Number(row.result_declared) === 1;
+  const existingSource = String(row.result_source || '');
+  const adminLocked = alreadyDeclared && existingSource === 'admin';
+  const unknownDeclaredLock =
+    alreadyDeclared &&
+    incomingSource !== 'admin' &&
+    existingSource !== 'scrape' &&
+    declared &&
+    normalizeResult(row.result) !== normalizeResult(resultVal) &&
+    !isOpenToCloseProgression(row.result, resultVal);
   let nextResult = row.result;
   let nextDeclared = alreadyDeclared ? 1 : 0;
+  let nextSource = row.result_source || null;
   let touchResultAt = null;
   let shouldNotify = false;
 
-  if (declared) {
+  if ((adminLocked || unknownDeclaredLock) && incomingSource !== 'admin') {
+    // Admin already saved this day's result — scrape cannot override it.
+    nextResult = row.result;
+    nextDeclared = 1;
+    nextSource = existingSource === 'admin' ? 'admin' : nextSource;
+  } else if (declared) {
     // Real result arrived or changed → notify once per new/changed value
     if (
       !alreadyDeclared ||
@@ -149,6 +190,7 @@ async function upsertMarketDaily({
     ) {
       nextResult = resultVal;
       nextDeclared = 1;
+      nextSource = incomingSource || nextSource;
       touchResultAt = nowSql;
       shouldNotify = true;
     }
@@ -167,6 +209,7 @@ async function upsertMarketDaily({
        scrape_timing = COALESCE(:scrapeTiming, scrape_timing),
        result = :result,
        result_declared = :declared,
+       result_source = :resultSource,
        last_seen_at = :now,
        result_updated_at = COALESCE(:resultUpdatedAt, result_updated_at),
        open_declared_at = CASE
@@ -186,6 +229,7 @@ async function upsertMarketDaily({
       scrapeTiming: scrapeTiming || null,
       result: nextResult,
       declared: nextDeclared,
+      resultSource: nextDeclared ? nextSource : null,
       now: nowSql,
       resultUpdatedAt: touchResultAt,
       hasOpen: nextParsed.hasOpen ? 1 : 0,
@@ -202,14 +246,46 @@ async function upsertMarketDaily({
     resultChanged: !!touchResultAt,
     shouldNotify,
     result: nextResult,
+    resultSource: nextDeclared ? nextSource : null,
+    adminLocked: adminLocked || unknownDeclaredLock,
     marketName: marketName.trim(),
     marketId,
   };
 }
 
+/** Clear a scrape-saved result so the live board stays blank. Admin results stay. */
+async function clearScrapeDailyResult({ marketId, resultDate }) {
+  await ensureDeclareColumns();
+  const rows = await query(
+    `SELECT id, result_source, result_declared
+     FROM market_daily
+     WHERE market_id = :marketId AND result_date = :resultDate
+     LIMIT 1`,
+    { marketId, resultDate }
+  );
+  if (!rows[0]) return { cleared: false, adminLocked: false };
+  if (String(rows[0].result_source || '') === 'admin') {
+    return { cleared: false, adminLocked: true };
+  }
+  await query(
+    `UPDATE market_daily
+     SET result = NULL,
+         result_declared = 0,
+         result_source = NULL,
+         result_updated_at = NULL,
+         open_declared_at = NULL,
+         close_declared_at = NULL
+     WHERE id = :id`,
+    { id: rows[0].id }
+  );
+  return { cleared: true, adminLocked: false };
+}
+
 module.exports = {
   upsertMarketDaily,
+  clearScrapeDailyResult,
   isDeclaredResult,
   isPlaceholderResult,
   ensureDeclareColumns,
+  normalizeResult,
 };
