@@ -266,6 +266,8 @@ router.get(
           withdrawPending: withdrawals.summary.pending,
           winTotal: Number(totals[0]?.winTotal || 0),
         },
+        withdrawals: withdrawals.items,
+        withdrawSummary: withdrawals.summary,
       });
     } catch (err) {
       next(err);

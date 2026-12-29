@@ -17,7 +17,6 @@ const {
   ensureAddMoneyEditSchema,
   editManualAddMoney,
 } = require('../../services/addMoneyEdits');
-const { notifyAdminActivity } = require('../../services/pushNotifications');
 const { syncBidLedgerAfterUpdate } = require('../../services/bidLedgerSync');
 const {
   marketGameDateString,
@@ -1316,21 +1315,6 @@ router.patch(
         ledgerId,
         newAmount: body.amount,
         actorId: req.user.id,
-      });
-
-      const fmt = (n) => `₹${Number(n).toFixed(2)}`;
-      notifyAdminActivity(out.userId, {
-        title: 'Deposit amount updated',
-        body: `Your added amount was updated from ${fmt(out.oldAmount)} to ${fmt(
-          out.newAmount
-        )}. New balance: ${fmt(out.balance)}`,
-        activity: out.delta > 0 ? 'balance_credit' : 'balance_debit',
-        kind: out.delta > 0 ? 'deposit' : 'withdraw',
-        extra: {
-          amount: Math.abs(out.delta),
-          balance: out.balance,
-          direction: out.delta > 0 ? 'credit' : 'debit',
-        },
       });
 
       res.json({ ok: true, ...out });

@@ -1,13 +1,11 @@
 /**
  * Admin edits of manual Add Money credits.
  *
- * The original ledger row is never rewritten: each edit books its own wallet
- * adjustment (ref_type 'add_money_edit', ref_id = original ledger id) so the
- * passbook shows the change, while reports use the effective amount
- * (original + every delta) for the original credit.
+ * The original ledger row is never rewritten and the user wallet is left
+ * untouched. Each edit only records the new deposit amount; reports use the
+ * effective amount (original + every delta) for that credit.
  */
 const { query, withTransaction } = require('../config/db');
-const cache = require('../config/redis');
 const { memoizeSchema } = require('./schemaUtils');
 const { isAdminManualCredit } = require('../utils/addFundHistory');
 
@@ -104,43 +102,17 @@ async function editManualAddMoney({ ledgerId, newAmount, actorId }) {
       throw httpError(400, 'NO_CHANGE', 'The new amount is the same as the current amount');
     }
 
-    await conn.execute(`INSERT IGNORE INTO wallets (user_id, balance) VALUES (?, 0)`, [row.userId]);
     const [wallets] = await conn.execute(
-      `SELECT balance FROM wallets WHERE user_id = ? FOR UPDATE`,
+      `SELECT balance FROM wallets WHERE user_id = ? LIMIT 1`,
       [row.userId]
     );
-    const balanceBefore = round2(wallets[0]?.balance);
-    if (delta < 0 && balanceBefore < -delta) {
-      throw httpError(
-        400,
-        'INSUFFICIENT_BALANCE',
-        `User wallet has only ${rs(balanceBefore)}. Cannot reduce by ${rs(-delta)}.`
-      );
-    }
-    const balance = round2(balanceBefore + delta);
+    const balance = round2(wallets[0]?.balance);
 
-    await conn.execute(
-      `UPDATE wallets SET balance = ?, version = version + 1 WHERE user_id = ?`,
-      [balance, row.userId]
-    );
-    const [ins] = await conn.execute(
-      `INSERT INTO wallet_ledger
-         (user_id, type, amount, balance_after, note, ref_type, ref_id)
-       VALUES (?, 'adjust', ?, ?, ?, ?, ?)`,
-      [
-        row.userId,
-        delta,
-        balance,
-        `Add money updated: ${rs(current)} to ${rs(target)}`,
-        EDIT_REF_TYPE,
-        String(ledgerId),
-      ]
-    );
     await conn.execute(
       `INSERT INTO add_money_edits
          (ledger_id, user_id, old_amount, new_amount, delta, correction_ledger_id, edited_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [ledgerId, row.userId, current, target, delta, Number(ins.insertId), actorId || null]
+       VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+      [ledgerId, row.userId, current, target, delta, actorId || null]
     );
 
     return {
@@ -151,11 +123,10 @@ async function editManualAddMoney({ ledgerId, newAmount, actorId }) {
       newAmount: target,
       delta,
       balance,
-      correctionLedgerId: Number(ins.insertId),
+      correctionLedgerId: null,
     };
   });
 
-  await cache.del(`wallet:${out.userId}`);
   return out;
 }
 
