@@ -13,6 +13,7 @@ const {
   copyMarketChart,
   listMarketChart,
 } = require('../../services/marketCharts');
+const { normalizeMarketName } = require('../../utils/listedMarkets');
 
 const router = express.Router();
 
@@ -321,6 +322,64 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       });
     }
 
+    const playDays = normalizePlayDays(body.playDays);
+    const sortOrder =
+      body.sortOrder != null
+        ? body.sortOrder
+        : 500 + Math.floor(Math.random() * 100);
+
+    const mainMarkets = await query(
+      `SELECT id, name, source FROM markets
+       WHERE id NOT LIKE 'starline-%'
+         AND id NOT LIKE 'jackpot-%'`
+    );
+    const nameKey = normalizeMarketName(name);
+    const sameNameRows = (mainMarkets || []).filter(
+      (row) => normalizeMarketName(row.name) === nameKey
+    );
+    const sameNameAdmin = sameNameRows.find((row) => row.source === 'admin');
+    const sameName = sameNameAdmin || sameNameRows[0] || null;
+    if (sameName && sameName.source === 'admin') {
+      return res.status(409).json({
+        ok: false,
+        error: 'ID_TAKEN',
+        message: 'Market name already exists',
+      });
+    }
+
+    // Keep the scrape market id so old jodi/panel chart history stays attached.
+    if (sameName && sameName.source !== 'admin') {
+      await query(
+        `UPDATE markets SET
+           name = :name,
+           open_time = :openTime,
+           close_time = :closeTime,
+           is_active = :active,
+           source = 'admin',
+           sort_order = :sort,
+           play_days = :playDays
+         WHERE id = :id`,
+        {
+          id: sameName.id,
+          name,
+          openTime: openSql,
+          closeTime: closeSql,
+          active: body.isActive ? 1 : 0,
+          sort: sortOrder,
+          playDays,
+        }
+      );
+      await bustCache();
+      const adopted = await query(
+        `SELECT id, name, open_time AS openTimeRaw, close_time AS closeTimeRaw,
+                is_active AS isActive, source, sort_order AS sortOrder,
+                play_days AS playDays, result
+         FROM markets WHERE id = :id LIMIT 1`,
+        { id: sameName.id }
+      );
+      return res.status(201).json({ ok: true, market: mapRow(adopted[0]) });
+    }
+
     let id = (body.id || slugify(name)).slice(0, 40);
     const existing = await query(
       `SELECT id, source FROM markets WHERE id = :id LIMIT 1`,
@@ -337,12 +396,6 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
         });
       }
     }
-
-    const playDays = normalizePlayDays(body.playDays);
-    const sortOrder =
-      body.sortOrder != null
-        ? body.sortOrder
-        : 500 + Math.floor(Math.random() * 100);
 
     await query(
       `INSERT INTO markets

@@ -4,7 +4,10 @@
  */
 const { query } = require('../config/db');
 const { parseMatkaResult } = require('../utils/matkaResult');
-const { isListedMarket } = require('../utils/listedMarkets');
+const {
+  isListedMarket,
+  normalizeMarketName,
+} = require('../utils/listedMarkets');
 
 function httpError(status, code, message) {
   const err = new Error(message);
@@ -56,7 +59,7 @@ function parseChartText(text) {
   return rows;
 }
 
-async function loadMainMarket(id) {
+async function loadMainMarket(id, { allowUnlisted = false } = {}) {
   if (isSlotMarket(id)) {
     throw httpError(400, 'INVALID_MARKET', 'Charts are only for main markets');
   }
@@ -65,10 +68,67 @@ async function loadMainMarket(id) {
      FROM markets WHERE id = :id LIMIT 1`,
     { id }
   );
-  if (!rows[0] || !isListedMarket(rows[0])) {
+  if (!rows[0] || (!allowUnlisted && !isListedMarket(rows[0]))) {
     throw httpError(404, 'NOT_FOUND', 'Market not found');
   }
   return rows[0];
+}
+
+/** Listed market plus scrape rows with the same name, so old chart history still loads. */
+async function chartMarketIds(market) {
+  const ids = [market.id];
+  const key = normalizeMarketName(market.name);
+  if (!key) return ids;
+
+  const rows = await query(
+    `SELECT id, name
+     FROM markets
+     WHERE id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'`
+  );
+  for (const row of rows || []) {
+    if (row.id === market.id) continue;
+    if (normalizeMarketName(row.name) === key) ids.push(row.id);
+  }
+  return ids;
+}
+
+async function listChartHistory(marketId, limit = 400, { allowUnlisted = false } = {}) {
+  const market = await loadMainMarket(marketId, { allowUnlisted });
+  const ids = await chartMarketIds(market);
+  const cap = Math.min(Math.max(Number(limit) || 400, 1), 800);
+  const placeholders = ids.map((_, i) => `:id${i}`).join(', ');
+  const params = {};
+  ids.forEach((id, i) => {
+    params[`id${i}`] = id;
+  });
+
+  const rows = await query(
+    `SELECT md.market_id AS id, md.market_name AS name, md.result,
+            DATE_FORMAT(md.result_date, '%Y-%m-%d') AS resultDate,
+            md.open_time AS openTime, md.close_time AS closeTime,
+            md.result_updated_at AS resultUpdatedAt,
+            md.result_declared AS resultDeclared
+     FROM market_daily md
+     WHERE md.market_id IN (${placeholders})
+       AND md.result_declared = 1
+     ORDER BY md.result_date DESC`,
+    params
+  );
+
+  const byDate = new Map();
+  for (const row of rows || []) {
+    const date = String(row.resultDate || '').slice(0, 10);
+    if (!date) continue;
+    const existing = byDate.get(date);
+    if (!existing || row.id === market.id) {
+      byDate.set(date, row);
+    }
+  }
+
+  return Array.from(byDate.values())
+    .sort((a, b) => String(b.resultDate).localeCompare(String(a.resultDate)))
+    .slice(0, cap);
 }
 
 async function upsertChartRow(market, date, result) {
@@ -128,7 +188,7 @@ async function uploadMarketChart({ marketId, rows, text }) {
 
 async function copyMarketChart({ targetId, sourceId }) {
   const target = await loadMainMarket(targetId);
-  const source = await loadMainMarket(sourceId);
+  const source = await loadMainMarket(sourceId, { allowUnlisted: true });
   if (target.source !== 'admin') {
     throw httpError(
       400,
@@ -139,16 +199,11 @@ async function copyMarketChart({ targetId, sourceId }) {
   if (target.id === source.id) {
     throw httpError(400, 'SAME_MARKET', 'Choose a different source market');
   }
-  const rows = await query(
-    `SELECT DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate, result
-     FROM market_daily
-     WHERE market_id = :sourceId
-       AND result_declared = 1
-       AND result IS NOT NULL
-       AND result <> ''
-     ORDER BY result_date ASC`,
-    { sourceId: source.id }
-  );
+  const history = await listChartHistory(source.id, 800, { allowUnlisted: true });
+  const rows = history
+    .filter((row) => row.result)
+    .map((row) => ({ resultDate: row.resultDate, result: row.result }))
+    .reverse();
   let saved = 0;
   for (const row of rows) {
     const result = normalizeResult(row.result);
@@ -168,20 +223,16 @@ async function copyMarketChart({ targetId, sourceId }) {
 }
 
 async function listMarketChart(marketId, limit = 400) {
-  await loadMainMarket(marketId);
-  const rows = await query(
-    `SELECT DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate, result
-     FROM market_daily
-     WHERE market_id = :marketId AND result_declared = 1
-     ORDER BY result_date DESC
-     LIMIT ${Math.min(Math.max(Number(limit) || 400, 1), 800)}`,
-    { marketId }
-  );
-  return rows;
+  const rows = await listChartHistory(marketId, limit);
+  return rows.map((row) => ({
+    resultDate: row.resultDate,
+    result: row.result,
+  }));
 }
 
 module.exports = {
   uploadMarketChart,
   copyMarketChart,
   listMarketChart,
+  listChartHistory,
 };

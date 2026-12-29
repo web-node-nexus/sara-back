@@ -9,6 +9,7 @@ const {
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
 const { isListedMarket } = require('../../utils/listedMarkets');
+const { listChartHistory } = require('../../services/marketCharts');
 
 const router = express.Router();
 
@@ -174,18 +175,7 @@ router.get('/:id/results', requireAuth, async (req, res, next) => {
     }
 
     const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 400);
-    const rows = await query(
-      `SELECT md.market_id AS id, md.market_name AS name, md.result,
-              DATE_FORMAT(md.result_date, '%Y-%m-%d') AS resultDate,
-              md.open_time AS openTime, md.close_time AS closeTime,
-              md.result_updated_at AS resultUpdatedAt,
-              md.result_declared AS resultDeclared
-       FROM market_daily md
-       WHERE md.market_id = :id AND md.result_declared = 1
-       ORDER BY md.result_date DESC
-       LIMIT ${limit}`,
-      { id: marketId }
-    );
+    const rows = await listChartHistory(marketId, limit);
     res.json({ ok: true, marketId, items: rows });
   } catch (err) {
     next(err);
