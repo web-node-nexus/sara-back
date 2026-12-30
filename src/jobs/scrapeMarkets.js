@@ -3,9 +3,9 @@
  *
  * - Full market sync runs once a day (see dailyMarketSync.js)
  * - Every 2 minutes a light check looks only for new results
- * - Updates results only for markets admin/seed already added
- * - Matches scraped names to those markets; unmatched website rows are skipped
- * - Does not insert new markets from the scrape site
+ * - Listing is admin-only. Scrape never inserts or shows markets
+ * - Matches scraped names to listed markets; unmatched website rows are skipped
+ * - Writes a result only when admin has not already declared that day's result
  * - First scrape of a game day inserts market_daily; later scrapes reuse that row
  * - When a real result appears, updates the same daily row and live market result
  * - Sends a result push only when a result is newly declared or changes
@@ -35,7 +35,6 @@ const { loadCatalog } = require('../services/scrapeSyncStore');
 const { parseMatkaResult } = require('../utils/matkaResult');
 const { resetLiveMarketsIfDue } = require('./resetMarkets');
 const { settleMarketBids } = require('../services/settleMarketBids');
-const { reverseMarketResult } = require('../services/declareResult');
 const { clearChartCache } = require('../services/marketCharts');
 const {
   notifyResultToAllPlayersAsync,
@@ -310,17 +309,8 @@ async function loadAppMarkets() {
   );
 }
 
-/** Hide leftover auto-scraped markets so only admin/seed rows stay playable. */
+/** Hide leftover auto-scraped markets. Listing is decided only by admin add. */
 async function deactivateUnlistedScrapeMarkets() {
-  // Admin add used to leave website leftovers as scrape, which both apps hide.
-  await query(
-    `UPDATE markets
-     SET source = 'seed'
-     WHERE source = 'scrape'
-       AND is_active = 1
-       AND id NOT LIKE 'starline-%'
-       AND id NOT LIKE 'jackpot-%'`
-  );
   await query(
     `UPDATE markets
      SET is_active = 0
@@ -355,45 +345,6 @@ function findMarketByName(markets, scrapedName) {
   if (!key) return null;
   if (markets instanceof Map) return markets.get(key) || null;
   return (markets || []).find((m) => normalize(m.name) === key) || null;
-}
-
-function isWebsiteMarket(name) {
-  const key = normalize(name);
-  if (!key) return false;
-  if (catalog.has(key)) return true;
-  return !!MARKET_ID_MAP[key];
-}
-
-async function restoreWebsiteMarketSource(market) {
-  if (!market || market.source !== 'admin' || !isWebsiteMarket(market.name)) {
-    return market;
-  }
-  await query(`UPDATE markets SET source = 'seed' WHERE id = :id AND source = 'admin'`, {
-    id: market.id,
-  });
-  market.source = 'seed';
-  return market;
-}
-
-/** Undo a personal/admin result so the website result can settle cleanly. */
-async function unlockWebsiteResult(market, marketDate, currentResult) {
-  const parsed = parseMatkaResult(currentResult || '');
-  if (parsed.hasClose) {
-    await reverseMarketResult({
-      marketId: market.id,
-      session: 'close',
-      resultDate: marketDate,
-    });
-  }
-  const afterClose = await loadTodayDaily(market.id, marketDate);
-  const openParsed = parseMatkaResult(afterClose?.result || currentResult || '');
-  if (openParsed.hasOpen) {
-    await reverseMarketResult({
-      marketId: market.id,
-      session: 'open',
-      resultDate: marketDate,
-    });
-  }
 }
 
 async function marketIdTaken(id) {
@@ -478,25 +429,10 @@ async function applyScrapedRow(row, market, appSettings, { now }) {
       ? scrapedTimes.closeTime || market.closeTime || '23:00:00'
       : market.closeTime || scrapedTimes.closeTime || '23:00:00';
   const marketDate = marketGameDateForMarket(openSql, closeSql);
-  await restoreWebsiteMarketSource(market);
-  let todayDaily = await loadTodayDaily(id, marketDate);
-  let adminDeclared =
+  const todayDaily = await loadTodayDaily(id, marketDate);
+  const adminDeclared =
     Number(todayDaily?.declared) === 1 &&
     String(todayDaily?.resultSource || '') === 'admin';
-  const websiteMarket = isWebsiteMarket(market.name);
-  if (
-    websiteMarket &&
-    adminDeclared &&
-    isDeclaredResult(resultVal) &&
-    normalizeResult(todayDaily?.result) !== normalizeResult(resultVal)
-  ) {
-    console.log(
-      `[scraper] Replacing personal result for website market ${market.name}: ${todayDaily?.result} → ${resultVal}`
-    );
-    await unlockWebsiteResult(market, marketDate, todayDaily?.result);
-    todayDaily = await loadTodayDaily(id, marketDate);
-    adminDeclared = false;
-  }
   const stale = allowAutoResult
     ? await isStalePreviousDayResult(id, resultVal, marketDate)
     : false;
@@ -679,13 +615,7 @@ function isResultUnchanged(market, daily, resultVal, staleKey) {
   const declared = Number(daily.declared) === 1;
   if (declared) {
     if (String(daily.resultSource || '') === 'admin') {
-      if (
-        isWebsiteMarket(market.name) &&
-        isDeclaredResult(resultVal) &&
-        normalizeResult(daily.result) !== normalizeResult(resultVal)
-      ) {
-        return false;
-      }
+      // Admin already declared this day. Scrape must not overlap.
       return !daily.result || market.liveResult === daily.result;
     }
     if (!isDeclaredResult(resultVal)) {

@@ -1,6 +1,7 @@
 /**
  * Main markets that stay visible in the apps.
- * Scrape-only rows are hidden; scrape still fills results when names match.
+ * Only admin-listed rows (admin + existing seed board) are shown.
+ * Scrape never decides listing; it only fills results when names match.
  */
 
 function normalizeMarketName(name) {

@@ -295,12 +295,23 @@ async function runPersonalMarketResultsOnce() {
     );
 
     const catalog = await loadCatalog().catch(() => new Map());
+    const scrapeRows = await query(
+      `SELECT name FROM markets
+       WHERE source = 'scrape'
+         AND id NOT LIKE 'starline-%'
+         AND id NOT LIKE 'jackpot-%'`
+    ).catch(() => []);
+    const websiteNames = new Set([
+      ...catalog.keys(),
+      ...(scrapeRows || []).map((row) => normalizeMarketName(row.name)),
+    ]);
     const now = new Date();
     let checked = 0;
     for (const market of markets) {
       if (!canAutoResultForMarket(settings, market.name, market.id)) continue;
-      // Website markets keep dpboss results even if they were saved as admin.
-      if (catalog.has(normalizeMarketName(market.name))) continue;
+      // Website-named markets wait for scrape. Personal auto-result must not
+      // declare first, or scrape would be blocked by the admin lock.
+      if (websiteNames.has(normalizeMarketName(market.name))) continue;
       const today = marketGameDateForMarket(market.openTime, market.closeTime);
       const yesterday = shiftIstDate(today, -1);
       try {

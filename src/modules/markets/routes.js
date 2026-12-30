@@ -66,7 +66,7 @@ router.get('/', requireAuth, async (req, res, next) => {
       return res.json({ ok: true, items: cached, cached: true, serverNowMs });
     }
 
-    // Only admin/seed markets. Scrape fills results when the name matches.
+    // Only markets the admin listed. Scrape is not used for showing.
     const rows = await query(
       `SELECT id, name, open_time AS openTimeRaw, close_time AS closeTimeRaw,
               is_active AS isActive, sort_order AS sortOrder, source,

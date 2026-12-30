@@ -280,7 +280,7 @@ router.post(
   }
 );
 
-/** List admin/seed markets. Scrape-only rows stay hidden. */
+/** List admin-added markets. Scrape-only rows stay hidden. */
 router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -348,25 +348,17 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
     const sameNameAdmin = sameNameRows.find((row) => row.source === 'admin');
     const sameNameSeed = sameNameRows.find((row) => row.source === 'seed');
     const sameName = sameNameAdmin || sameNameSeed || sameNameRows[0] || null;
-    if (sameName && sameName.source === 'admin') {
-      return res.status(409).json({
-        ok: false,
-        error: 'ID_TAKEN',
-        message: 'Market name already exists',
-      });
-    }
 
-    // Keep the existing id so chart history stays attached.
-    // Seed stays seed so website results continue. Hidden scrape leftovers
-    // must become seed, otherwise admin/user lists hide source='scrape'.
-    if (sameName && sameName.source !== 'admin') {
+    // Admin add is the only thing that lists a market. Same-name leftovers
+    // keep their id so charts stay attached, and become a listed admin market.
+    if (sameName) {
       await query(
         `UPDATE markets SET
            name = :name,
            open_time = :openTime,
            close_time = :closeTime,
            is_active = :active,
-           source = 'seed',
+           source = 'admin',
            sort_order = :sort,
            play_days = :playDays
          WHERE id = :id`,
