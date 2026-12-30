@@ -14,8 +14,17 @@ function decode(value) {
   }
 }
 
+function decodeLink(link) {
+  let raw = String(link || '').trim().replace(/&amp;/g, '&');
+  if (!raw) return '';
+  if (/%3A%2F%2F/i.test(raw) || /^upi%3A/i.test(raw)) {
+    raw = decode(raw);
+  }
+  return raw;
+}
+
 function queryFromLink(link) {
-  const raw = String(link || '').trim();
+  const raw = decodeLink(link);
   if (!raw) return null;
   const qIndex = raw.indexOf('?');
   let query = qIndex >= 0 ? raw.slice(qIndex + 1) : '';
@@ -25,6 +34,7 @@ function queryFromLink(link) {
   }
   query = query.split('#')[0].replace(/&+$/, '').replace(/&amp;/g, '&');
   if (!/(?:^|&)pa=/i.test(query)) return null;
+  if (!/(?:^|&)cu=/i.test(query)) query = `${query}&cu=INR`;
   return query;
 }
 
@@ -41,11 +51,36 @@ function upiIntentFromLinks(links) {
   return query ? `upi://pay?${query}` : null;
 }
 
+function collectStrings(value, out = []) {
+  if (value == null) return out;
+  if (typeof value === 'string' || typeof value === 'number') {
+    out.push(String(value));
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value)) collectStrings(item, out);
+  }
+  return out;
+}
+
 function extractUpiFromHtml(html) {
-  const text = String(html || '');
-  const match = text.match(/upi:\/\/pay\?[^"'\\\s<]+/i);
-  if (!match) return null;
-  return upiIntentFromLinks([decode(match[0].replace(/&amp;/g, '&'))]);
+  const text = decodeLink(html);
+  const patterns = [
+    /upi:\/\/pay\?[^"'\\\s<]+/i,
+    /intent:\/\/pay\?[^"'\\\s<#]+/i,
+    /(?:phonepe|tez|gpay|paytmmp):\/\/[^"'\\\s<]*pa=[^"'\\\s<]+/i,
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (!match) continue;
+    const intent = upiIntentFromLinks([decode(match[0])]);
+    if (intent) return intent;
+  }
+  return null;
 }
 
 module.exports = {
@@ -53,4 +88,5 @@ module.exports = {
   upiQueryFromLinks,
   upiIntentFromLinks,
   extractUpiFromHtml,
+  collectStrings,
 };

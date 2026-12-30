@@ -4,7 +4,11 @@ const {
   getDepositRuntime,
   getWithdrawRuntime,
 } = require('../../services/paymentGateway');
-const { upiIntentFromLinks, extractUpiFromHtml } = require('../../utils/upiIntent');
+const {
+  upiIntentFromLinks,
+  extractUpiFromHtml,
+  collectStrings,
+} = require('../../utils/upiIntent');
 
 function formBody(fields) {
   const body = new URLSearchParams();
@@ -143,23 +147,26 @@ async function createPayment({
   }
 
   const payUrl = result.payment_url || result.paymentUrl || null;
-  const phonepeLink = result.phonepe_link || null;
-  const paytmLink = result.paytm_link || null;
-  let qrPayload =
-    upiIntentFromLinks([
-      result.bhim_link,
-      result.upi_intent,
-      result.qr_data,
-      phonepeLink,
-      paytmLink,
-    ]) ||
-    result.bhim_link ||
-    result.upi_intent ||
-    null;
+  const nested =
+    result.upi_intent && typeof result.upi_intent === 'object' ? result.upi_intent : {};
+  const phonepeLink = result.phonepe_link || nested.phonepe_link || null;
+  const paytmLink = result.paytm_link || nested.paytm_link || null;
+  let qrPayload = upiIntentFromLinks([
+    result.bhim_link,
+    nested.bhim_link,
+    result.gpay_link,
+    nested.gpay_link,
+    typeof result.upi_intent === 'string' ? result.upi_intent : null,
+    result.qr_data,
+    result.qr,
+    phonepeLink,
+    paytmLink,
+    ...collectStrings(result),
+  ]);
 
   // Some IMB accounts only return the hosted page. Pull the UPI QR from it
   // so the app can open Google Pay directly.
-  if (!upiIntentFromLinks([qrPayload]) && payUrl) {
+  if (!qrPayload && payUrl) {
     try {
       const page = await fetch(payUrl, {
         method: 'GET',

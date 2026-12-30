@@ -35,6 +35,7 @@ const {
   upsertPaymentMethod,
   listPaymentHistory,
 } = require('../../utils/paymentMethods');
+const { upiIntentFromLinks } = require('../../utils/upiIntent');
 
 const router = express.Router();
 
@@ -230,7 +231,9 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       {
         imbRef: pay.imbRef,
         payUrl: pay.payUrl,
-        qr: pay.qrPayload,
+        qr:
+          upiIntentFromLinks([pay.qrPayload, pay.phonepeLink, pay.paytmLink]) ||
+          pay.qrPayload,
         phonepe: pay.phonepeLink || null,
         paytm: pay.paytmLink || null,
         checkLink: pay.checkLink || null,
@@ -247,8 +250,12 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       orderId,
       amount: body.amount,
       payUrl: pay.payUrl,
-      qrPayload: pay.qrPayload,
-      upiIntent: pay.qrPayload,
+      qrPayload:
+        upiIntentFromLinks([pay.qrPayload, pay.phonepeLink, pay.paytmLink]) ||
+        pay.qrPayload,
+      upiIntent:
+        upiIntentFromLinks([pay.qrPayload, pay.phonepeLink, pay.paytmLink]) ||
+        pay.qrPayload,
       phonepeLink: pay.phonepeLink,
       paytmLink: pay.paytmLink,
       checkLink: pay.checkLink,
