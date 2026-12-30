@@ -10,6 +10,8 @@ const {
   canAutoResultForMarket,
 } = require('../services/appSettings');
 const { declareMarketResult } = require('../services/declareResult');
+const { loadCatalog } = require('../services/scrapeSyncStore');
+const { normalizeMarketName } = require('../utils/listedMarkets');
 const { parseMatkaResult } = require('../utils/matkaResult');
 const {
   marketGameDateForMarket,
@@ -292,10 +294,13 @@ async function runPersonalMarketResultsOnce() {
          AND id NOT LIKE 'jackpot-%'`
     );
 
+    const catalog = await loadCatalog().catch(() => new Map());
     const now = new Date();
     let checked = 0;
     for (const market of markets) {
       if (!canAutoResultForMarket(settings, market.name, market.id)) continue;
+      // Website markets keep dpboss results even if they were saved as admin.
+      if (catalog.has(normalizeMarketName(market.name))) continue;
       const today = marketGameDateForMarket(market.openTime, market.closeTime);
       const yesterday = shiftIstDate(today, -1);
       try {

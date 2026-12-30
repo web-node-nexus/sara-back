@@ -355,7 +355,8 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       });
     }
 
-    // Keep the scrape market id so old jodi/panel chart history stays attached.
+    // Keep the scrape/seed market id and source so website results stay attached.
+    // Converting it to admin would switch the market onto personal auto-result.
     if (sameName && sameName.source !== 'admin') {
       await query(
         `UPDATE markets SET
@@ -363,7 +364,6 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
            open_time = :openTime,
            close_time = :closeTime,
            is_active = :active,
-           source = 'admin',
            sort_order = :sort,
            play_days = :playDays
          WHERE id = :id`,

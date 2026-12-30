@@ -35,6 +35,7 @@ const { loadCatalog } = require('../services/scrapeSyncStore');
 const { parseMatkaResult } = require('../utils/matkaResult');
 const { resetLiveMarketsIfDue } = require('./resetMarkets');
 const { settleMarketBids } = require('../services/settleMarketBids');
+const { reverseMarketResult } = require('../services/declareResult');
 const { clearChartCache } = require('../services/marketCharts');
 const {
   notifyResultToAllPlayersAsync,
@@ -347,6 +348,45 @@ function findMarketByName(markets, scrapedName) {
   return (markets || []).find((m) => normalize(m.name) === key) || null;
 }
 
+function isWebsiteMarket(name) {
+  const key = normalize(name);
+  if (!key) return false;
+  if (catalog.has(key)) return true;
+  return !!MARKET_ID_MAP[key];
+}
+
+async function restoreWebsiteMarketSource(market) {
+  if (!market || market.source !== 'admin' || !isWebsiteMarket(market.name)) {
+    return market;
+  }
+  await query(`UPDATE markets SET source = 'seed' WHERE id = :id AND source = 'admin'`, {
+    id: market.id,
+  });
+  market.source = 'seed';
+  return market;
+}
+
+/** Undo a personal/admin result so the website result can settle cleanly. */
+async function unlockWebsiteResult(market, marketDate, currentResult) {
+  const parsed = parseMatkaResult(currentResult || '');
+  if (parsed.hasClose) {
+    await reverseMarketResult({
+      marketId: market.id,
+      session: 'close',
+      resultDate: marketDate,
+    });
+  }
+  const afterClose = await loadTodayDaily(market.id, marketDate);
+  const openParsed = parseMatkaResult(afterClose?.result || currentResult || '');
+  if (openParsed.hasOpen) {
+    await reverseMarketResult({
+      marketId: market.id,
+      session: 'open',
+      resultDate: marketDate,
+    });
+  }
+}
+
 async function marketIdTaken(id) {
   const rows = await query(`SELECT id FROM markets WHERE id = :id LIMIT 1`, {
     id,
@@ -429,10 +469,25 @@ async function applyScrapedRow(row, market, appSettings, { now }) {
       ? scrapedTimes.closeTime || market.closeTime || '23:00:00'
       : market.closeTime || scrapedTimes.closeTime || '23:00:00';
   const marketDate = marketGameDateForMarket(openSql, closeSql);
-  const todayDaily = await loadTodayDaily(id, marketDate);
-  const adminDeclared =
+  await restoreWebsiteMarketSource(market);
+  let todayDaily = await loadTodayDaily(id, marketDate);
+  let adminDeclared =
     Number(todayDaily?.declared) === 1 &&
     String(todayDaily?.resultSource || '') === 'admin';
+  const websiteMarket = isWebsiteMarket(market.name);
+  if (
+    websiteMarket &&
+    adminDeclared &&
+    isDeclaredResult(resultVal) &&
+    normalizeResult(todayDaily?.result) !== normalizeResult(resultVal)
+  ) {
+    console.log(
+      `[scraper] Replacing personal result for website market ${market.name}: ${todayDaily?.result} → ${resultVal}`
+    );
+    await unlockWebsiteResult(market, marketDate, todayDaily?.result);
+    todayDaily = await loadTodayDaily(id, marketDate);
+    adminDeclared = false;
+  }
   const stale = allowAutoResult
     ? await isStalePreviousDayResult(id, resultVal, marketDate)
     : false;
@@ -533,6 +588,7 @@ async function applyScrapedRows(rows) {
   const now = toMysqlDatetime(new Date());
   const todayIst = marketGameDateString();
   await ensureDeclareColumns();
+  if (!catalogLoaded) await refreshCatalog();
   const appSettings = await getAppSettings();
   await deactivateUnlistedScrapeMarkets();
   ignoredStale.clear();
@@ -614,6 +670,13 @@ function isResultUnchanged(market, daily, resultVal, staleKey) {
   const declared = Number(daily.declared) === 1;
   if (declared) {
     if (String(daily.resultSource || '') === 'admin') {
+      if (
+        isWebsiteMarket(market.name) &&
+        isDeclaredResult(resultVal) &&
+        normalizeResult(daily.result) !== normalizeResult(resultVal)
+      ) {
+        return false;
+      }
       return !daily.result || market.liveResult === daily.result;
     }
     if (!isDeclaredResult(resultVal)) {
@@ -634,6 +697,7 @@ function isResultUnchanged(market, daily, resultVal, staleKey) {
  */
 async function applyResultUpdates(rows) {
   await ensureDeclareColumns();
+  if (!catalogLoaded) await refreshCatalog();
   const appSettings = await getAppSettings();
   if (!appSettings.autoResult) return { checked: 0, updated: 0 };
 
