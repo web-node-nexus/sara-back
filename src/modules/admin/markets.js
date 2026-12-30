@@ -346,7 +346,8 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       (row) => normalizeMarketName(row.name) === nameKey
     );
     const sameNameAdmin = sameNameRows.find((row) => row.source === 'admin');
-    const sameName = sameNameAdmin || sameNameRows[0] || null;
+    const sameNameSeed = sameNameRows.find((row) => row.source === 'seed');
+    const sameName = sameNameAdmin || sameNameSeed || sameNameRows[0] || null;
     if (sameName && sameName.source === 'admin') {
       return res.status(409).json({
         ok: false,
@@ -355,8 +356,9 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       });
     }
 
-    // Keep the scrape/seed market id and source so website results stay attached.
-    // Converting it to admin would switch the market onto personal auto-result.
+    // Keep the existing id so chart history stays attached.
+    // Seed stays seed so website results continue. Hidden scrape leftovers
+    // must become seed, otherwise admin/user lists hide source='scrape'.
     if (sameName && sameName.source !== 'admin') {
       await query(
         `UPDATE markets SET
@@ -364,6 +366,7 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
            open_time = :openTime,
            close_time = :closeTime,
            is_active = :active,
+           source = 'seed',
            sort_order = :sort,
            play_days = :playDays
          WHERE id = :id`,

@@ -312,6 +312,15 @@ async function loadAppMarkets() {
 
 /** Hide leftover auto-scraped markets so only admin/seed rows stay playable. */
 async function deactivateUnlistedScrapeMarkets() {
+  // Admin add used to leave website leftovers as scrape, which both apps hide.
+  await query(
+    `UPDATE markets
+     SET source = 'seed'
+     WHERE source = 'scrape'
+       AND is_active = 1
+       AND id NOT LIKE 'starline-%'
+       AND id NOT LIKE 'jackpot-%'`
+  );
   await query(
     `UPDATE markets
      SET is_active = 0
