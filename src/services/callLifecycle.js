@@ -7,13 +7,22 @@ const { query, withTransaction } = require('../config/db');
 const { config } = require('../config/env');
 const { ensureCallSchema } = require('./callSchema');
 const { getFirebaseAdmin, sendCallEndedPush } = require('./pushNotifications');
+const { publishToUsers } = require('./liveEvents');
 
 const RING_TIMEOUT_SEC = 45;
 const RING_TIMEOUT_MS = RING_TIMEOUT_SEC * 1000;
 /** Ringing rows older than this predate the lifecycle job; close them silently. */
 const STALE_RING_SEC = 10 * 60;
-/** Apps poll every 1–2 s during a call; this much silence means that side is gone. */
-const PARTICIPANT_GONE_SEC = 45;
+/** Silence allowed while an answered call is still connecting. */
+const PARTICIPANT_GONE_SEC = 60;
+/**
+ * Connected calls: Android pauses JS timers when the screen is off, and older
+ * builds have no native heartbeat. Agora drops a dead peer within ~20 s and
+ * the surviving side hangs up, so this is only a backstop.
+ */
+const CONNECTED_GONE_SEC = 10 * 60;
+/** Upper bound on how long an API response waits for Firebase. */
+const SIDE_EFFECT_WAIT_MS = 800;
 const EXPIRY_INTERVAL_MS = 5 * 1000;
 const FINISH_ATTEMPTS = 3;
 
@@ -53,6 +62,48 @@ function verifyDeclineToken(callId, calleeId, token) {
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
+/** Per-participant token for the native heartbeat service. */
+function heartbeatSignature(callId, userId) {
+  return crypto
+    .createHmac('sha256', config.jwt.accessSecret)
+    .update(`call-heartbeat:${callId}:${userId}`)
+    .digest('base64url');
+}
+
+function signHeartbeatToken(callId, userId) {
+  return heartbeatSignature(String(callId), Number(userId));
+}
+
+function verifyHeartbeatToken(callId, userId, token) {
+  const expected = Buffer.from(signHeartbeatToken(callId, userId));
+  const given = Buffer.from(String(token || ''));
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
+/** Firebase writes can hang while offline; never hold a call request on them. */
+function settleWithin(promise, ms = SIDE_EFFECT_WAIT_MS) {
+  let timer;
+  const safe = Promise.resolve(promise).catch((err) =>
+    console.error('[call] side effect:', err?.message)
+  );
+  return Promise.race([
+    safe,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function announce(call, status, endReason = null) {
+  publishToUsers([call.callerId, call.calleeId], {
+    type: 'call_status',
+    callId: call.callId,
+    threadId: Number(call.threadId),
+    status,
+    endReason,
+  });
+}
+
 async function loadCall(callId) {
   await ensureCallSchema();
   const rows = await query(
@@ -84,6 +135,10 @@ function resolveTermination(call, { reason, byUserId }) {
   if (reason === 'timeout') {
     if (call.status !== 'ringing') return null;
     return { status: 'ended', outcome: 'missed', endReason: 'no_answer' };
+  }
+  // A late "Decline" must not cut a call that was already answered.
+  if (reason === 'rejected' && (call.status === 'accepted' || call.status === 'connected')) {
+    return null;
   }
   if (reason === 'update_required') {
     return { status: 'ended', outcome: 'missed', endReason: 'update_required' };
@@ -222,7 +277,12 @@ async function finishCall(callId, { reason, byUserId = null }) {
       }
     );
     if (res.affectedRows === 1) {
-      await runSideEffects(call, decision);
+      announce(call, decision.status, decision.endReason);
+      // Repeat once the chat entry exists so open chats pick it up.
+      const sideEffects = runSideEffects(call, decision).then(() =>
+        announce(call, decision.status, decision.endReason)
+      );
+      await settleWithin(sideEffects);
       return decision;
     }
   }
@@ -232,21 +292,25 @@ async function finishCall(callId, { reason, byUserId = null }) {
 /** Callee picked up: only a still-ringing call can be answered. */
 async function markAccepted(callId, calleeId) {
   await ensureCallSchema();
-  await query(
-    `UPDATE call_invites SET status = 'accepted', callee_seen_at = NOW()
+  const res = await query(
+    `UPDATE call_invites SET status = 'accepted', callee_seen_at = NOW(),
+            caller_seen_at = NOW()
      WHERE call_id = :callId AND callee_id = :calleeId
        AND status = 'ringing' AND logged_at IS NULL
        AND created_at > NOW() - INTERVAL ${RING_TIMEOUT_SEC} SECOND`,
     { callId, calleeId }
   );
-  return loadCall(callId);
+  const call = await loadCall(callId);
+  if (call && res.affectedRows === 1) announce(call, 'accepted');
+  return call;
 }
 
 async function markConnected(callId) {
   await ensureCallSchema();
   await query(
     `UPDATE call_invites
-     SET status = 'connected', connected_at = COALESCE(connected_at, NOW())
+     SET status = 'connected', connected_at = COALESCE(connected_at, NOW()),
+         caller_seen_at = NOW(), callee_seen_at = NOW()
      WHERE call_id = :callId AND logged_at IS NULL
        AND status IN ('accepted', 'connected')`,
     { callId }
@@ -310,13 +374,16 @@ async function expireRingingCalls() {
  * end the call so the other side's screen closes too.
  */
 async function endAbandonedCalls() {
+  const limit = `NOW() - INTERVAL (CASE WHEN status = 'connected'
+    THEN ${CONNECTED_GONE_SEC} ELSE ${PARTICIPANT_GONE_SEC} END) SECOND`;
+  const callerGone = `COALESCE(caller_seen_at, created_at) < ${limit}`;
+  const calleeGone = `COALESCE(callee_seen_at, created_at) < ${limit}`;
   const rows = await query(
     `SELECT call_id AS callId, caller_id AS callerId, callee_id AS calleeId,
-            COALESCE(caller_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND AS callerGone
+            ${callerGone} AS callerGone
      FROM call_invites
      WHERE status IN ('accepted', 'connected') AND logged_at IS NULL
-       AND (COALESCE(caller_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND
-         OR COALESCE(callee_seen_at, created_at) < NOW() - INTERVAL ${PARTICIPANT_GONE_SEC} SECOND)
+       AND (${callerGone} OR ${calleeGone})
      ORDER BY created_at ASC
      LIMIT 50`
   );
@@ -327,6 +394,32 @@ async function endAbandonedCalls() {
     }).catch((err) => console.error(`[call] abandon ${row.callId}:`, err.message));
   }
   return rows.length;
+}
+
+/** A caller can only be in one call; close leftovers from a lost response. */
+async function endPreviousCallsBy(callerId) {
+  await ensureCallSchema();
+  const rows = await query(
+    `SELECT call_id AS callId FROM call_invites
+     WHERE caller_id = :callerId AND logged_at IS NULL
+       AND status IN ('ringing', 'accepted', 'connected')`,
+    { callerId }
+  );
+  for (const row of rows) {
+    await finishCall(row.callId, { reason: 'hangup', byUserId: callerId }).catch((err) =>
+      console.error(`[call] close previous ${row.callId}:`, err.message)
+    );
+  }
+}
+
+/** Staff who are already on, or being rung for, another call. */
+async function busyUserIds() {
+  await ensureCallSchema();
+  const rows = await query(
+    `SELECT caller_id AS callerId, callee_id AS calleeId FROM call_invites
+     WHERE logged_at IS NULL AND status IN ('ringing', 'accepted', 'connected')`
+  );
+  return new Set(rows.flatMap((r) => [Number(r.callerId), Number(r.calleeId)]));
 }
 
 let expiryTimer = null;
@@ -352,6 +445,11 @@ module.exports = {
   callEventText,
   signDeclineToken,
   verifyDeclineToken,
+  signHeartbeatToken,
+  verifyHeartbeatToken,
+  settleWithin,
+  endPreviousCallsBy,
+  busyUserIds,
   loadCall,
   ringRemainingMs,
   resolveTermination,

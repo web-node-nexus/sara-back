@@ -59,6 +59,16 @@ async function declareJackpotResult({ slotId, result, resultDate }) {
     resultSource: 'admin',
   });
 
+  if (dailyOut?.shouldNotify && dailyOut.result) {
+    notifyResultToAllPlayersAsync({
+      kind: 'jackpot',
+      marketId: slot.id,
+      marketName: slot.name,
+      result: dailyOut.result,
+      resultDate: date,
+    });
+  }
+
   let settle = null;
   try {
     settle = await settleMarketBids({
@@ -69,16 +79,6 @@ async function declareJackpotResult({ slotId, result, resultDate }) {
     });
   } catch (err) {
     console.error('[jackpot] settle failed', slot.id, err);
-  }
-
-  if (dailyOut?.shouldNotify && dailyOut.result) {
-    notifyResultToAllPlayersAsync({
-      kind: 'jackpot',
-      marketId: slot.id,
-      marketName: slot.name,
-      result: dailyOut.result,
-      resultDate: date,
-    });
   }
 
   return {

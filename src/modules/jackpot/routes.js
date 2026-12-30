@@ -100,7 +100,7 @@ router.get('/chart', requireAuth, async (req, res, next) => {
       byDate[r.resultDate][r.slotId] = String(r.result).replace(/\D/g, '').padStart(2, '0');
     }
     if (!byDate[today]) byDate[today] = {};
-    const dates = Object.keys(byDate).sort((a, b) => (a < b ? 1 : -1));
+    const dates = Object.keys(byDate).sort();
     res.json({
       ok: true,
       slots: slots.map((s) => ({

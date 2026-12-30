@@ -7,6 +7,7 @@ function isSlowUpload(req) {
     url.includes('/media') ||
     url.includes('/how-to-play-video') ||
     url.includes('/calls') ||
+    url.includes('/notifications/live') ||
     url.startsWith('/uploads')
   );
 }

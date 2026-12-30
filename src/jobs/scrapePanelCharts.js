@@ -4,13 +4,13 @@
  * Writes market_daily only. Does not notify or settle bids.
  */
 
-const cron = require('node-cron');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const { query } = require('../config/db');
 const { config } = require('../config/env');
 const { ensureDeclareColumns } = require('../services/marketDaily');
 const { normalizeMarketName } = require('../utils/listedMarkets');
+const { clearChartCache } = require('../services/marketCharts');
 
 const DEFAULT_SCRAPE_URL = 'https://dpbossss.com/';
 const FETCH_HEADERS = {
@@ -93,6 +93,25 @@ function parsePanelChartHtml(html) {
   return out;
 }
 
+/** Same output as parsePanelChartHtml, but yields between slices so requests keep flowing. */
+async function parsePanelChartInSlices(html) {
+  const open = String(html).match(/<table[^>]*class=["'][^"']*p-tbl[^"']*["'][^>]*>/i);
+  if (!open) return parsePanelChartHtml(html);
+  const rest = html.slice(open.index);
+  const close = rest.search(/<\/table>/i);
+  const body = (close < 0 ? rest : rest.slice(0, close)).match(/<tbody[^>]*>([\s\S]*?)(?:<\/tbody>|$)/i);
+  if (!body) return parsePanelChartHtml(html);
+
+  const trs = body[1].split(/(?=<tr[\s>])/i);
+  const out = [];
+  for (let i = 0; i < trs.length; i += 60) {
+    const slice = `${open[0]}<tbody>${trs.slice(i, i + 60).join('')}</tbody></table>`;
+    out.push(...parsePanelChartHtml(slice));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return out;
+}
+
 function extractChartSlugMap(html) {
   const $ = cheerio.load(html);
   const map = new Map();
@@ -135,7 +154,22 @@ async function loadListedMarkets() {
   );
 }
 
-async function saveChartRows(market, rows) {
+/** Keep only dates that are not already stored, so daily runs write a handful of rows. */
+async function missingChartRows(market, rows) {
+  const stored = await query(
+    `SELECT DATE_FORMAT(result_date, '%Y-%m-%d') AS resultDate
+     FROM market_daily
+     WHERE market_id = :id AND result_declared = 1
+       AND result IS NOT NULL AND result <> ''`,
+    { id: market.id }
+  );
+  const have = new Set((stored || []).map((r) => r.resultDate));
+  return rows.filter((row) => !have.has(row.date));
+}
+
+async function saveChartRows(market, parsedRows) {
+  if (!parsedRows.length) return 0;
+  const rows = await missingChartRows(market, parsedRows);
   if (!rows.length) return 0;
   const chunkSize = 150;
   let saved = 0;
@@ -176,78 +210,75 @@ async function saveChartRows(market, rows) {
   return saved;
 }
 
-async function scrapePanelCharts() {
+/**
+ * @param {{ slugMap?: Map<string,string>, marketId?: string }} [opts]
+ * @returns {Promise<{ filled: number, failed: number, total: number }|null>}
+ */
+async function scrapePanelCharts({ slugMap: knownSlugs, marketId } = {}) {
   if (chartRunning) {
     console.warn('[chart-scraper] Previous run still in progress — skip');
-    return;
+    return null;
   }
   chartRunning = true;
   try {
     await ensureDeclareColumns();
     const origin = scrapeOrigin();
-    const markets = await loadListedMarkets();
+    let markets = await loadListedMarkets();
+    if (marketId) markets = markets.filter((m) => m.id === marketId);
     if (!markets.length) {
       console.warn('[chart-scraper] No listed markets to backfill');
-      return;
+      return { filled: 0, failed: 0, total: 0 };
     }
 
-    let slugMap = new Map();
-    try {
-      const homeHtml = await fetchHtml(`${origin}/`);
-      slugMap = extractChartSlugMap(homeHtml);
-    } catch (err) {
-      console.error('[chart-scraper] Homepage chart map failed:', err.message);
+    let slugMap = knownSlugs || new Map();
+    if (!knownSlugs) {
+      try {
+        const homeHtml = await fetchHtml(`${origin}/`);
+        slugMap = extractChartSlugMap(homeHtml);
+      } catch (err) {
+        console.error('[chart-scraper] Homepage chart map failed:', err.message);
+      }
     }
 
     let filled = 0;
+    let failed = 0;
     for (const market of markets) {
       const key = normalizeMarketName(market.name);
       const slugFile = slugMap.get(key) || `${slugifyMarketName(market.name)}.php`;
       const url = `${origin}/panel-chart-record/${slugFile.replace(/^\/+/, '')}`;
       try {
         const html = await fetchHtml(url);
-        const rows = parsePanelChartHtml(html);
+        const rows = await parsePanelChartInSlices(html);
         if (!rows.length) {
           console.warn(`[chart-scraper] No chart rows for ${market.name} @ ${url}`);
         } else {
           const saved = await saveChartRows(market, rows);
+          if (saved) clearChartCache();
           filled += 1;
           console.log(
-            `[chart-scraper] ${market.name}: parsed ${rows.length}, saved ${saved}`
+            `[chart-scraper] ${market.name}: parsed ${rows.length}, new ${saved}`
           );
         }
       } catch (err) {
+        const status = err.response?.status;
+        // A 404 just means a personal market has no chart on the website.
+        if (status !== 404) failed += 1;
         console.error(`[chart-scraper] ${market.name} failed:`, err.message);
       }
-      await sleep(350);
+      await sleep(1000);
     }
 
     console.log(`[chart-scraper] Done — markets ${filled}/${markets.length}`);
+    return { filled, failed, total: markets.length };
   } finally {
     chartRunning = false;
   }
 }
 
-function startPanelChartJob() {
-  setTimeout(() => {
-    scrapePanelCharts().catch((err) =>
-      console.error('[chart-scraper] Initial run failed:', err.message)
-    );
-  }, 12000);
-
-  cron.schedule('20 4 * * *', () => {
-    scrapePanelCharts().catch((err) =>
-      console.error('[chart-scraper] Scheduled run failed:', err.message)
-    );
-  });
-
-  console.log('[chart-scraper] Scheduled: daily panel chart history backfill');
-}
-
 module.exports = {
-  startPanelChartJob,
   scrapePanelCharts,
   parsePanelChartHtml,
+  parsePanelChartInSlices,
   extractChartSlugMap,
   slugifyMarketName,
 };

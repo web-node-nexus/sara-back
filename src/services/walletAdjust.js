@@ -63,6 +63,13 @@ async function adjustPlayerWallet({ userId, amount, direction, note, actorId, gu
         [userId, String(actorId), direction === 'credit' ? amt : -amt]
       );
       if (recent[0]) {
+        if (direction === 'debit') {
+          throw httpError(
+            409,
+            'DUPLICATE_DEBIT',
+            'The same amount was deducted from this user a moment ago'
+          );
+        }
         throw httpError(
           409,
           'DUPLICATE_CREDIT',

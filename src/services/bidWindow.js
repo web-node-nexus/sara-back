@@ -8,7 +8,7 @@
  */
 
 const { query } = require('../config/db');
-const { marketGameDateForMarket } = require('../utils/istDate');
+const { marketBidDateForMarket } = require('../utils/istDate');
 const { nowSecondsIST } = require('../utils/istTime');
 const { parseMatkaResult } = require('../utils/matkaResult');
 const { ensureDeclareColumns } = require('./marketDaily');
@@ -245,7 +245,7 @@ async function assertSessionResultOpen({
   bids,
 }) {
   await ensureDeclareColumns();
-  const date = marketGameDateForMarket(openTime, closeTime);
+  const date = marketBidDateForMarket(openTime, closeTime);
   const daily = await query(
     `SELECT result FROM market_daily
      WHERE market_id = :id AND result_date = :date

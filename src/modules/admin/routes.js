@@ -20,7 +20,8 @@ const { sendWithdrawNotice } = require('../../services/withdrawNotifications');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
 const { STATEMENT_TYPES, loadPlayerStatement } = require('../../services/playerStatement');
-const { addFundByStaff } = require('../../services/staffFunds');
+const { addFundByStaff, deductFundByStaff } = require('../../services/staffFunds');
+const { setProviderCalculatorLock } = require('../../services/calculatorGate');
 
 const router = express.Router();
 
@@ -342,6 +343,59 @@ router.post(
         amount: out.amount,
         ledgerId: out.ledgerId,
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/users/:id/deduct-fund',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().parse(req.params.id);
+      const body = z
+        .object({
+          amount: z
+            .number()
+            .min(0.01)
+            .max(500000)
+            .refine((n) => Math.abs(Math.round(n * 100) - n * 100) < 1e-6, 'Max 2 decimal places'),
+          note: z.string().trim().max(120).optional(),
+          allowDuplicate: z.boolean().optional(),
+        })
+        .parse(req.body);
+      const out = await deductFundByStaff({
+        userId: id,
+        amount: body.amount,
+        note: body.note,
+        actorId: req.user.id,
+        allowDuplicate: !!body.allowDuplicate,
+      });
+      res.status(201).json({
+        ok: true,
+        balance: out.balance,
+        amount: out.amount,
+        ledgerId: out.ledgerId,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/** On/off for the service provider app lock, from inside that app. */
+router.patch(
+  '/calculator-lock',
+  requireAuth,
+  requireRole('provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
+      const calculatorGate = await setProviderCalculatorLock(req.user.id, enabled);
+      res.json({ ok: true, calculatorGate });
     } catch (err) {
       next(err);
     }

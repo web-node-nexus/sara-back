@@ -16,6 +16,7 @@ async function reconcilePendingDepositsOnce() {
   const rows = await query(
     `SELECT id FROM payment_orders
      WHERE status = 'pending'
+       AND merchant_id <> 'MERCHANT_UPI'
        AND created_at >= DATE_SUB(NOW(), INTERVAL ${LOOKBACK_HOURS} HOUR)
      ORDER BY id ASC
      LIMIT ${BATCH}`

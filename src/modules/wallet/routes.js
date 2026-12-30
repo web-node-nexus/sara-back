@@ -4,8 +4,18 @@ const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
 const { createPayment } = require('../payments/imb');
-const { creditDepositFromOrder, tryCreditIfImbPaid } = require('./service');
+const {
+  creditDepositFromOrder,
+  tryCreditIfImbPaid,
+  confirmMerchantUpiDeposit,
+} = require('./service');
 const { getDepositRuntime } = require('../../services/paymentGateway');
+const {
+  isMerchantUpiGateway,
+  isValidUpiId,
+  createMerchantUpiPayment,
+  MERCHANT_UPI_ID,
+} = require('../payments/merchantUpi');
 const { expandBidLedgerRows } = require('../../services/expandBidLedger');
 const { repairUserBidLedger } = require('../../services/bidLedgerSync');
 const { toIso } = require('../../utils/toIso');
@@ -23,6 +33,7 @@ const {
   dedupePaymentRows,
   pruneDuplicatePayments,
   upsertPaymentMethod,
+  listPaymentHistory,
 } = require('../../utils/paymentMethods');
 
 const router = express.Router();
@@ -174,24 +185,39 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
     const phone = users[0]?.phone || '9999999999';
 
     const runtime = await getDepositRuntime();
+    const merchantUpi = isMerchantUpiGateway(runtime.gateway);
+    if (merchantUpi && !isValidUpiId(runtime.merchantUpi)) {
+      return res.status(503).json({
+        ok: false,
+        error: 'MERCHANT_UPI_MISSING',
+        message: 'Merchant UPI is not set. Ask admin to add it in Deposit Setting.',
+      });
+    }
     const result = await query(
       `INSERT INTO payment_orders (user_id, amount, status, merchant_id)
        VALUES (:userId, :amount, 'pending', :merchantId)`,
       {
         userId: req.user.id,
         amount: body.amount,
-        merchantId: runtime.merchantId,
+        merchantId: merchantUpi ? MERCHANT_UPI_ID : runtime.merchantId,
       }
     );
     const orderId = result.insertId;
-    const pay = await createPayment({
-      orderId,
-      amount: body.amount,
-      userId: req.user.id,
-      customerMobile: phone,
-      remark1: users[0]?.name || `user-${req.user.id}`,
-      remark2: `deposit:${orderId}`,
-    });
+    const pay = merchantUpi
+      ? createMerchantUpiPayment({
+          orderId,
+          amount: body.amount,
+          upiId: runtime.merchantUpi,
+          merchantName: runtime.merchantName,
+        })
+      : await createPayment({
+          orderId,
+          amount: body.amount,
+          userId: req.user.id,
+          customerMobile: phone,
+          remark1: users[0]?.name || `user-${req.user.id}`,
+          remark2: `deposit:${orderId}`,
+        });
     await query(
       `UPDATE payment_orders
        SET imb_ref = :imbRef,
@@ -212,7 +238,7 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       }
     );
 
-    if (runtime.mock) {
+    if (!merchantUpi && runtime.mock) {
       await creditDepositFromOrder(orderId, pay.imbRef);
     }
 
@@ -222,13 +248,15 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       amount: body.amount,
       payUrl: pay.payUrl,
       qrPayload: pay.qrPayload,
+      upiIntent: pay.qrPayload,
       phonepeLink: pay.phonepeLink,
       paytmLink: pay.paytmLink,
       checkLink: pay.checkLink,
       imbRef: pay.imbRef,
       redirectUrl: runtime.redirectUrl,
-      mockAutoCredited: runtime.mock,
-      status: runtime.mock ? 'paid' : 'pending',
+      gateway: merchantUpi ? 'merchant_upi' : runtime.gateway,
+      mockAutoCredited: !merchantUpi && runtime.mock,
+      status: !merchantUpi && runtime.mock ? 'paid' : 'pending',
     });
   } catch (err) {
     next(err);
@@ -246,7 +274,7 @@ router.get(
       const rows = await query(
         `SELECT id, user_id AS userId, amount, status, pay_url AS payUrl,
                 qr_payload AS qrPayload, phonepe_link AS phonepeLink,
-                paytm_link AS paytmLink
+                paytm_link AS paytmLink, merchant_id AS merchantId
          FROM payment_orders
          WHERE id = :id AND user_id = :userId
          LIMIT 1`,
@@ -259,7 +287,7 @@ router.get(
 
       let providerStatus = null;
       let providerMessage = null;
-      if (order.status === 'pending') {
+      if (order.status === 'pending' && order.merchantId !== MERCHANT_UPI_ID) {
         const out = await tryCreditIfImbPaid(orderId);
         providerStatus = out.status || null;
         providerMessage = out.message || null;
@@ -290,7 +318,34 @@ router.get(
         qrPayload: order.qrPayload,
         phonepeLink: order.phonepeLink,
         paytmLink: order.paytmLink,
+        gateway: order.merchantId === MERCHANT_UPI_ID ? 'merchant_upi' : 'imb',
         balance: wallets[0] ? Number(wallets[0].balance) : 0,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/deposit/:orderId/confirm',
+  requireAuth,
+  requireRole('player'),
+  async (req, res, next) => {
+    try {
+      const orderId = Number(req.params.orderId);
+      const body = z.object({ utr: z.string().min(8).max(35) }).parse(req.body);
+      const out = await confirmMerchantUpiDeposit(orderId, req.user.id, body.utr);
+      const wallets = await query(
+        `SELECT balance FROM wallets WHERE user_id = :userId LIMIT 1`,
+        { userId: req.user.id }
+      );
+      res.json({
+        ok: true,
+        orderId,
+        status: 'paid',
+        amount: out.amount,
+        balance: wallets[0] ? Number(wallets[0].balance) : out.balance || 0,
       });
     } catch (err) {
       next(err);
@@ -367,6 +422,26 @@ router.post('/payment-methods', requireAuth, requireRole('player'), async (req, 
     next(err);
   }
 });
+
+router.get(
+  '/payment-methods/history',
+  requireAuth,
+  requireRole('player'),
+  async (req, res, next) => {
+    try {
+      const rows = await listPaymentHistory(req.user.id, req.query.limit);
+      res.json({
+        ok: true,
+        items: rows.map((r) => ({
+          ...r,
+          createdAt: toIso(r.createdAt),
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.get('/withdraw/eligibility', requireAuth, requireRole('player'), async (req, res, next) => {
   try {

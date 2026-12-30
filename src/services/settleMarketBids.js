@@ -415,8 +415,22 @@ async function summarizeMarketBids({
 }
 
 /** Pay any pending winners whose result is already declared. */
+let catchUpRunning = false;
+
 async function settleDeclaredPendingBids() {
+  if (catchUpRunning) return { markets: 0, won: 0 };
+  catchUpRunning = true;
+  try {
+    return await runSettleCatchUp();
+  } finally {
+    catchUpRunning = false;
+  }
+}
+
+async function runSettleCatchUp() {
   const from = shiftIstDate(marketGameDateString(), -14);
+  // Only days that have a pending bid. The window is padded by a day on each
+  // side to cover UTC storage and overnight markets.
   const rows = await query(
     `SELECT md.market_id AS marketId, md.market_name AS marketName,
             md.result, DATE_FORMAT(md.result_date, '%Y-%m-%d') AS resultDate
@@ -427,6 +441,8 @@ async function settleDeclaredPendingBids() {
        AND EXISTS (
          SELECT 1 FROM bids b
          WHERE b.market_id = md.market_id AND b.status = 'pending'
+           AND b.created_at >= DATE_SUB(md.result_date, INTERVAL 1 DAY)
+           AND b.created_at < DATE_ADD(md.result_date, INTERVAL 2 DAY)
        )
      ORDER BY md.result_date ASC`,
     { fromDate: from }

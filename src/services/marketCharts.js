@@ -9,6 +9,35 @@ const {
   normalizeMarketName,
 } = require('../utils/listedMarkets');
 
+const CHART_CACHE_MS = 5 * 60 * 1000;
+const CHART_CACHE_MAX = 60;
+const chartCache = new Map();
+let chartCacheGen = 0;
+
+function clearChartCache() {
+  chartCacheGen += 1;
+  chartCache.clear();
+}
+
+/** Player-facing chart history, oldest first, served from memory between changes. */
+async function getPublicChart(marketId, limit) {
+  const key = `${marketId}|${limit}`;
+  const hit = chartCache.get(key);
+  if (hit) {
+    if (hit.expiresAt > Date.now()) return hit.rows;
+    chartCache.delete(key);
+  }
+  const gen = chartCacheGen;
+  const rows = (await listChartHistory(marketId, limit)).reverse();
+  if (gen === chartCacheGen) {
+    if (chartCache.size >= CHART_CACHE_MAX) {
+      chartCache.delete(chartCache.keys().next().value);
+    }
+    chartCache.set(key, { rows, expiresAt: Date.now() + CHART_CACHE_MS });
+  }
+  return rows;
+}
+
 function httpError(status, code, message) {
   const err = new Error(message);
   err.status = status;
@@ -183,6 +212,7 @@ async function uploadMarketChart({ marketId, rows, text }) {
   if (!saved) {
     throw httpError(400, 'INVALID_CHART', 'No valid chart rows were found');
   }
+  clearChartCache();
   return { ok: true, marketId: market.id, saved, skipped: skipped.length };
 }
 
@@ -214,6 +244,7 @@ async function copyMarketChart({ targetId, sourceId }) {
   if (!saved) {
     throw httpError(400, 'EMPTY_SOURCE', 'The source market has no chart rows');
   }
+  clearChartCache();
   return {
     ok: true,
     targetId: target.id,
@@ -235,4 +266,6 @@ module.exports = {
   copyMarketChart,
   listMarketChart,
   listChartHistory,
+  getPublicChart,
+  clearChartCache,
 };

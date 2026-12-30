@@ -1,6 +1,15 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { getAppSettings } = require('../../services/appSettings');
+const { creditWelcomeBonus } = require('../../services/welcomeBonus');
+const {
+  beginPlayerSession,
+  deviceIdFromReq,
+  loadPlayerSession,
+  sessionMismatch,
+  sessionReplacedDenial,
+} = require('../../services/playerSession');
+const { publishToUsers } = require('../../services/liveEvents');
 const crypto = require('crypto');
 const { z } = require('zod');
 const { query } = require('../../config/db');
@@ -13,6 +22,8 @@ const {
 } = require('../../middleware/auth');
 const {
   accessDenial,
+  deletedDenial,
+  loadUserAccess,
   ensureAccountAccessSchema,
   markPending,
 } = require('../../services/accountAccess');
@@ -25,13 +36,44 @@ const {
 
 const router = express.Router();
 
-async function issueTokens(user) {
-  const accessToken = signAccess({
+const REGISTRATION_CLOSED = {
+  ok: false,
+  error: 'REGISTRATION_CLOSED',
+  message: 'Registration is closed. Please contact support.',
+};
+
+async function assertRegistrationOpen(res) {
+  const settings = await getAppSettings();
+  if (settings.registrationOpen === false) {
+    res.status(403).json(REGISTRATION_CLOSED);
+    return false;
+  }
+  return true;
+}
+
+async function issueTokens(user, req) {
+  let sessionVersion;
+  const deviceId = deviceIdFromReq(req);
+  if (user.role === 'player') {
+    sessionVersion = await beginPlayerSession(user.id, deviceId);
+    publishToUsers([user.id], {
+      type: 'session_replaced',
+      deviceId: deviceId || null,
+      sessionVersion,
+    });
+  }
+  const payload = {
     sub: user.id,
     role: user.role,
     loginId: user.login_id,
-  });
-  const refreshToken = signRefresh({ sub: user.id, role: user.role });
+  };
+  if (sessionVersion != null) payload.sv = sessionVersion;
+  const accessToken = signAccess(payload);
+  const refreshToken = signRefresh(
+    sessionVersion != null
+      ? { sub: user.id, role: user.role, sv: sessionVersion }
+      : { sub: user.id, role: user.role }
+  );
   const tokenHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
   const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
   await query(
@@ -93,6 +135,7 @@ router.post('/check-phone', async (req, res, next) => {
     );
     const user = rows[0];
     if (!user) {
+      if (!(await assertRegistrationOpen(res))) return;
       return res.json({
         ok: true,
         exists: false,
@@ -143,6 +186,7 @@ router.post('/send-otp', async (req, res, next) => {
         message: 'Number already registered — please log in with your password',
       });
     }
+    if (body.purpose === 'signup' && !(await assertRegistrationOpen(res))) return;
     if (body.purpose === 'forgot' && !exists) {
       return res.status(404).json({
         ok: false,
@@ -196,6 +240,7 @@ router.post('/verify-otp', async (req, res, next) => {
     if (!phone) {
       return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
     }
+    if (body.purpose === 'signup' && !(await assertRegistrationOpen(res))) return;
 
     const rows = await query(
       `SELECT id, code_hash, attempts, expires_at, consumed
@@ -284,6 +329,8 @@ router.post('/set-password', async (req, res, next) => {
       return res.status(400).json({ ok: false, error: 'INVALID_PHONE' });
     }
 
+    if (!(await assertRegistrationOpen(res))) return;
+
     const ticket = await consumeTicket(phone, 'signup', body.otpTicket);
     if (!ticket) {
       return res.status(400).json({ ok: false, error: 'INVALID_TICKET' });
@@ -301,7 +348,6 @@ router.post('/set-password', async (req, res, next) => {
     const name = (body.name || `Player ${phone.slice(-4)}`).trim();
     const settings = await getAppSettings();
     const userStatus = settings.autoApprove ? 'active' : 'blocked';
-    const welcomeBonus = Number(settings.welcomeBonus || 0);
 
     const result = await query(
       `INSERT INTO users (login_id, phone, password_hash, name, role, status)
@@ -312,19 +358,7 @@ router.post('/set-password', async (req, res, next) => {
     if (userStatus !== 'active') {
       await markPending(userId);
     }
-    const initialBalance = welcomeBonus > 0 ? welcomeBonus : 0;
-    await query(
-      `INSERT INTO wallets (user_id, balance) VALUES (:userId, :balance)`,
-      { userId, balance: initialBalance }
-    );
-    if (welcomeBonus > 0) {
-      await query(
-        `INSERT INTO wallet_ledger
-          (user_id, type, amount, balance_after, note, ref_type)
-         VALUES (:userId, 'deposit', :amount, :balance, 'Welcome bonus', 'welcome_bonus')`,
-        { userId, amount: welcomeBonus, balance: initialBalance }
-      );
-    }
+    await creditWelcomeBonus(userId);
 
     const user = {
       id: userId,
@@ -333,7 +367,7 @@ router.post('/set-password', async (req, res, next) => {
       name,
       role: 'player',
     };
-    const tokens = await issueTokens(user);
+    const tokens = await issueTokens(user, req);
     res.status(201).json({ ok: true, user: publicUser(user), ...tokens });
   } catch (err) {
     if (err.code === 'ER_DUP_ENTRY') {
@@ -382,7 +416,7 @@ router.post('/login-password', async (req, res, next) => {
     if (!ok) {
       return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
     }
-    const tokens = await issueTokens(user);
+    const tokens = await issueTokens(user, req);
     res.json({ ok: true, user: publicUser(user), ...tokens });
   } catch (err) {
     next(err);
@@ -429,7 +463,7 @@ router.post('/reset-password', async (req, res, next) => {
       id: user.id,
     });
 
-    const tokens = await issueTokens(user);
+    const tokens = await issueTokens(user, req);
     res.json({ ok: true, user: publicUser(user), ...tokens });
   } catch (err) {
     next(err);
@@ -466,7 +500,7 @@ router.post('/login', async (req, res, next) => {
     if (!ok) {
       return res.status(401).json({ ok: false, error: 'INVALID_CREDENTIALS' });
     }
-    const tokens = await issueTokens(user);
+    const tokens = await issueTokens(user, req);
     const profile =
       user.role === 'admin'
         ? await enrichAdminUser(user)
@@ -487,7 +521,17 @@ router.post('/refresh', async (req, res, next) => {
     let decoded;
     try {
       decoded = jwt.verify(refreshToken, config.jwt.refreshSecret);
-    } catch {
+    } catch (err) {
+      // A genuine but expired token may still learn that its account is gone.
+      if (err?.name === 'TokenExpiredError') {
+        const old = jwt.verify(refreshToken, config.jwt.refreshSecret, {
+          ignoreExpiration: true,
+        });
+        if (old.role === 'player' && !(await loadUserAccess(old.sub))) {
+          const gone = deletedDenial();
+          return res.status(gone.status).json(gone.body);
+        }
+      }
       return res.status(401).json({ ok: false, error: 'INVALID_TOKEN' });
     }
     const tokenHash = crypto
@@ -501,6 +545,18 @@ router.post('/refresh', async (req, res, next) => {
       { tokenHash, userId: decoded.sub }
     );
     if (!rows[0]) {
+      // Deleting an account removes its refresh tokens along with it.
+      if (decoded.role === 'player' && !(await loadUserAccess(decoded.sub))) {
+        const gone = deletedDenial();
+        return res.status(gone.status).json(gone.body);
+      }
+      if (decoded.role === 'player') {
+        const session = await loadPlayerSession(decoded.sub);
+        if (sessionMismatch(session, decoded, deviceIdFromReq(req))) {
+          const replaced = sessionReplacedDenial();
+          return res.status(replaced.status).json(replaced.body);
+        }
+      }
       return res.status(401).json({ ok: false, error: 'INVALID_TOKEN' });
     }
     await ensureAccountAccessSchema();
@@ -510,18 +566,27 @@ router.post('/refresh', async (req, res, next) => {
       { id: decoded.sub }
     );
     const user = users[0];
-    if (!user) {
+    if (!user && decoded.role !== 'player') {
       return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
     }
-    const denial = accessDenial(user);
+    const denial = user ? accessDenial(user) : deletedDenial();
     if (denial) {
       return res.status(denial.status).json(denial.body);
     }
-    const accessToken = signAccess({
+    const accessPayload = {
       sub: user.id,
       role: user.role,
       loginId: user.login_id,
-    });
+    };
+    if (user.role === 'player') {
+      const session = await loadPlayerSession(user.id);
+      if (sessionMismatch(session, decoded, deviceIdFromReq(req))) {
+        const replaced = sessionReplacedDenial();
+        return res.status(replaced.status).json(replaced.body);
+      }
+      accessPayload.sv = Number(session?.sessionVersion || 0);
+    }
+    const accessToken = signAccess(accessPayload);
     res.json({ ok: true, accessToken });
   } catch (err) {
     next(err);

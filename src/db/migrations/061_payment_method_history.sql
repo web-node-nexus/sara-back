@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS user_payment_method_history (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NOT NULL,
+  payment_id BIGINT UNSIGNED NULL,
+  action ENUM('added','updated','removed') NOT NULL,
+  type ENUM('bank','upi') NOT NULL,
+  actor ENUM('user','admin') NOT NULL DEFAULT 'user',
+  label VARCHAR(120) NULL,
+  bank_name VARCHAR(120) NULL,
+  account_name VARCHAR(120) NULL,
+  account_number VARCHAR(40) NULL,
+  ifsc VARCHAR(20) NULL,
+  upi_id VARCHAR(120) NULL,
+  prev_label VARCHAR(120) NULL,
+  prev_bank_name VARCHAR(120) NULL,
+  prev_account_name VARCHAR(120) NULL,
+  prev_account_number VARCHAR(40) NULL,
+  prev_ifsc VARCHAR(20) NULL,
+  prev_upi_id VARCHAR(120) NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_upmh_user_created (user_id, created_at DESC),
+  CONSTRAINT fk_upmh_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

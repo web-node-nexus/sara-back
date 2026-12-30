@@ -3,7 +3,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const path = require('path');
-const rateLimit = require('express-rate-limit');
+const { apiRateLimit } = require('./middleware/rateLimit');
 const { requestTimeout } = require('./middleware/timeout');
 const { errorHandler } = require('./middleware/errorHandler');
 const { requireAuth } = require('./middleware/auth');
@@ -113,13 +113,7 @@ function createApp() {
     res.json({ ok: true, service: 'sara567-api', ts: Date.now() });
   });
 
-  const limiter = rateLimit({
-    windowMs: 60_000,
-    max: 180,
-    standardHeaders: true,
-    legacyHeaders: false,
-  });
-  app.use('/api/', limiter);
+  app.use('/api/', ...apiRateLimit);
   app.use(['/api/v1/admin', '/api/v1/chat', '/api/v1/calls'], maskCustomerContactsForProviders);
 
   app.use('/api/v1/auth', authRoutes);

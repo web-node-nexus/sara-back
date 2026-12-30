@@ -183,6 +183,31 @@ function publicConfig(settings) {
   };
 }
 
+/** Staff may only switch the provider lock; the trigger stays admin-managed. */
+async function setProviderCalculatorLock(actorId, enabled) {
+  const [staff] = await query(
+    `SELECT id, status FROM users
+     WHERE id = :id AND role IN ('admin', 'provider') LIMIT 1`,
+    { id: actorId }
+  );
+  if (!staff || staff.status !== 'active') {
+    const err = new Error('Your account cannot change the calculator lock');
+    err.status = 403;
+    err.code = 'FORBIDDEN';
+    throw err;
+  }
+  const fields = { gateEnabled: !!enabled };
+  if (enabled) {
+    const current = await getCalculatorGateSettings('provider');
+    if (!current.allowAdd && !current.allowSub && !current.allowMul && !current.allowDiv) {
+      fields.allowAdd = true;
+    }
+  }
+  const settings = await updateCalculatorGateSettings(fields, 'provider');
+  console.log(`[calculator] provider lock ${enabled ? 'on' : 'off'} by staff #${staff.id}`);
+  return publicConfig(settings);
+}
+
 async function logAttempt({ userId, deviceHint, success, displayValue }) {
   await query(
     `INSERT INTO calculator_gate_logs
@@ -201,6 +226,7 @@ async function logAttempt({ userId, deviceHint, success, displayValue }) {
 module.exports = {
   getCalculatorGateSettings,
   updateCalculatorGateSettings,
+  setProviderCalculatorLock,
   publicConfig,
   logAttempt,
 };

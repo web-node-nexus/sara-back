@@ -32,6 +32,8 @@ router.get('/config', async (_req, res, next) => {
         website: s.website,
         howToPlayVideoUrl: s.howToPlayVideoUrl || '',
         gameStatus: s.gameStatus,
+        gamePlayOff: !!s.gamePlayOff,
+        registrationOpen: s.registrationOpen !== false,
         welcomeBonus: s.welcomeBonus,
         deposit: {
           autoDepositStatus: s.autoDepositStatus,
@@ -56,12 +58,29 @@ router.get('/config', async (_req, res, next) => {
   }
 });
 
+/** Lightweight public status — polled by the player app, even before login. */
+router.get('/status', async (_req, res, next) => {
+  try {
+    const s = await getAppSettings();
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      gamePlayOff: !!s.gamePlayOff,
+      gameStatus: !!s.gameStatus,
+      registrationOpen: s.registrationOpen !== false,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /** App lock — public, needed before login. ?app=provider for the service provider app. */
 router.get('/calculator-gate', async (req, res, next) => {
   try {
     const target =
       String(req.query.app || '').toLowerCase() === 'provider' ? 'provider' : 'admin';
     const settings = await getCalculatorGateSettings(target);
+    res.set('Cache-Control', 'no-store');
     res.json({ ok: true, calculatorGate: publicConfig(settings) });
   } catch (err) {
     next(err);

@@ -115,7 +115,8 @@ async function declareMarketResult({
     );
   }
 
-  // If market row missing (edge), ignore update count
+  // Apps refetch as soon as the push lands, well before settlement ends.
+  await cache.del('markets:v3');
 
   const shouldNotify = !!dailyOut?.shouldNotify && !!dailyOut.result;
   if (shouldNotify) {

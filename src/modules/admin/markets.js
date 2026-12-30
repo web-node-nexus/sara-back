@@ -12,10 +12,17 @@ const {
   uploadMarketChart,
   copyMarketChart,
   listMarketChart,
+  clearChartCache,
 } = require('../../services/marketCharts');
 const { normalizeMarketName } = require('../../utils/listedMarkets');
+const { isSlotMarketId, resolveResultDate } = require('../../utils/istDate');
 
 const router = express.Router();
+
+function adminResultDate(marketId, requested, market) {
+  if (!requested || isSlotMarketId(marketId)) return requested;
+  return resolveResultDate(requested, market?.openTime, market?.closeTime);
+}
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -129,6 +136,7 @@ function mapRow(r) {
 }
 
 async function bustCache() {
+  clearChartCache();
   await cache.del('markets:v3');
 }
 
@@ -377,6 +385,7 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
          FROM markets WHERE id = :id LIMIT 1`,
         { id: sameName.id }
       );
+      require('../../jobs/dailyMarketSync').syncNewMarketChart(sameName.id);
       return res.status(201).json({ ok: true, market: mapRow(adopted[0]) });
     }
 
@@ -421,6 +430,7 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
        FROM markets WHERE id = :id LIMIT 1`,
       { id }
     );
+    require('../../jobs/dailyMarketSync').syncNewMarketChart(id);
     res.status(201).json({ ok: true, market: mapRow(rows[0]) });
   } catch (err) {
     next(err);
@@ -541,7 +551,8 @@ router.post(
         .parse(req.body);
 
       const rows = await query(
-        `SELECT id, name FROM markets WHERE id = :id LIMIT 1`,
+        `SELECT id, name, open_time AS openTime, close_time AS closeTime
+         FROM markets WHERE id = :id LIMIT 1`,
         { id }
       );
       if (!rows[0]) {
@@ -553,7 +564,7 @@ router.post(
         marketName: rows[0].name,
         result: body.result,
         session: body.session || 'open',
-        resultDate: body.date,
+        resultDate: adminResultDate(rows[0].id, body.date, rows[0]),
       });
       res.json(out);
     } catch (err) {
@@ -598,7 +609,7 @@ router.post(
         result: body.result,
         source: rows[0].source,
         session: body.session || 'full',
-        resultDate: body.date,
+        resultDate: adminResultDate(rows[0].id, body.date, rows[0]),
       });
       await bustCache();
       res.json(out);
@@ -625,10 +636,15 @@ router.post(
         })
         .parse(req.body);
 
+      const rows = await query(
+        `SELECT open_time AS openTime, close_time AS closeTime
+         FROM markets WHERE id = :id LIMIT 1`,
+        { id }
+      );
       const out = await reverseMarketResult({
         marketId: id,
         session: body.session,
-        resultDate: body.date,
+        resultDate: adminResultDate(id, body.date, rows[0]),
       });
       await bustCache();
       res.json(out);

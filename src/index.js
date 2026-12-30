@@ -2,11 +2,12 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const { config } = require('./config/env');
 const { createApp } = require('./app');
-const { startScrapeJob, scrapeAndStore } = require('./jobs/scrapeMarkets');
-const { startPanelChartJob } = require('./jobs/scrapePanelCharts');
+const { startScrapeJob, prepareDailyRows } = require('./jobs/scrapeMarkets');
+const { startDailyMarketSyncJob } = require('./jobs/dailyMarketSync');
 const { startMarketResetJob } = require('./jobs/resetMarkets');
 const { startStarlineJob } = require('./jobs/starlineResults');
 const { startJackpotJob } = require('./jobs/jackpotResults');
+const { startPersonalMarketResultJob } = require('./jobs/personalMarketResults');
 const { startDepositReconcileJob } = require('./jobs/reconcileDeposits');
 const { settleDeclaredPendingBids } = require('./services/settleMarketBids');
 const { startTurnServer } = require('./services/turnServer');
@@ -19,15 +20,17 @@ app.listen(config.port, () => {
   console.log(
     `SARA567 API listening on :${config.port} (timeout ${config.apiTimeoutMs}ms)`
   );
-  startMarketResetJob(scrapeAndStore);
+  startMarketResetJob(prepareDailyRows);
   startScrapeJob();
-  startPanelChartJob();
+  startDailyMarketSyncJob();
   startStarlineJob();
   startJackpotJob();
+  startPersonalMarketResultJob();
   startDepositReconcileJob();
   startTurnServer();
   prefetchIceServers();
   startCallExpiryJob();
+  require('./services/pushNotifications').warmUpPush();
   startWithdrawReconcileJob();
   settleDeclaredPendingBids().catch((err) =>
     console.error('[settle] Startup catch-up failed:', err.message)

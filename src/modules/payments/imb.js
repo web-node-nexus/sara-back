@@ -4,6 +4,7 @@ const {
   getDepositRuntime,
   getWithdrawRuntime,
 } = require('../../services/paymentGateway');
+const { upiIntentFromLinks, extractUpiFromHtml } = require('../../utils/upiIntent');
 
 function formBody(fields) {
   const body = new URLSearchParams();
@@ -141,15 +142,46 @@ async function createPayment({
     throw err;
   }
 
+  const payUrl = result.payment_url || result.paymentUrl || null;
+  const phonepeLink = result.phonepe_link || null;
+  const paytmLink = result.paytm_link || null;
+  let qrPayload =
+    upiIntentFromLinks([
+      result.bhim_link,
+      result.upi_intent,
+      result.qr_data,
+      phonepeLink,
+      paytmLink,
+    ]) ||
+    result.bhim_link ||
+    result.upi_intent ||
+    null;
+
+  // Some IMB accounts only return the hosted page. Pull the UPI QR from it
+  // so the app can open Google Pay directly.
+  if (!upiIntentFromLinks([qrPayload]) && payUrl) {
+    try {
+      const page = await fetch(payUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(8000),
+      });
+      const html = await page.text();
+      qrPayload = extractUpiFromHtml(html) || qrPayload;
+    } catch (err) {
+      console.warn('[imb] payment page UPI lookup failed:', err.message || err);
+    }
+  }
+
   return {
     imbRef:
       result.orderId ||
       result.order_id ||
       String(orderId),
-    payUrl: result.payment_url || result.paymentUrl || null,
-    qrPayload: result.bhim_link || result.upi_intent || null,
-    phonepeLink: result.phonepe_link || null,
-    paytmLink: result.paytm_link || null,
+    payUrl,
+    qrPayload,
+    phonepeLink,
+    paytmLink,
     checkLink: result.check_link || result.checkLink || null,
     merchantId: runtime.merchantId,
     mock: false,

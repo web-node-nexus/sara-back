@@ -1,6 +1,12 @@
 const jwt = require('jsonwebtoken');
 const { config } = require('../config/env');
-const { accessDenial, loadUserAccess } = require('../services/accountAccess');
+const { accessDenial, deletedDenial, loadUserAccess } = require('../services/accountAccess');
+const {
+  sessionReplacedDenial,
+  deviceIdFromReq,
+  loadPlayerSession,
+  sessionMismatch,
+} = require('../services/playerSession');
 
 function signAccess(payload) {
   return jwt.sign(payload, config.jwt.accessSecret, {
@@ -20,8 +26,9 @@ async function requireAuth(req, res, next) {
   if (!token) {
     return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
   }
+  let decoded;
   try {
-    const decoded = jwt.verify(token, config.jwt.accessSecret);
+    decoded = jwt.verify(token, config.jwt.accessSecret);
     req.user = {
       id: decoded.sub,
       role: decoded.role,
@@ -32,15 +39,19 @@ async function requireAuth(req, res, next) {
   }
 
   const allowBlocked = req.authAllowBlocked === true;
-  if (!allowBlocked && req.user.role === 'player') {
+  if (req.user.role === 'player') {
     try {
       const user = await loadUserAccess(req.user.id);
-      const denial = accessDenial(user);
-      if (denial) {
-        return res.status(denial.status).json(denial.body);
+      if (!allowBlocked) {
+        const denial = user ? accessDenial(user) : deletedDenial();
+        if (denial) {
+          return res.status(denial.status).json(denial.body);
+        }
       }
-      if (!user) {
-        return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      const session = await loadPlayerSession(req.user.id);
+      if (sessionMismatch(session, decoded, deviceIdFromReq(req))) {
+        const replaced = sessionReplacedDenial();
+        return res.status(replaced.status).json(replaced.body);
       }
     } catch (err) {
       return next(err);

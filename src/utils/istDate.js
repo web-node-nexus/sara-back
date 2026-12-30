@@ -1,11 +1,14 @@
 /**
  * IST calendar helpers for scrape daily rows + admin reports.
- * Main-market game day rolls at 12:00 AM IST.
- * Overnight markets (close after midnight) stay on the previous game date
+ * Result day rolls at 02:00 AM IST, so a close result published after
+ * midnight (e.g. Main Bazar at 12:10 AM) is saved on the day it belongs to.
+ * Bid day still rolls at 12:00 AM IST: bids placed after midnight count
+ * toward the new calendar date.
+ * Overnight markets (close after midnight) keep the previous bid date
  * until that market's close time.
  */
 
-const MARKET_RESET_MINUTES = 0;
+const MARKET_RESET_MINUTES = 2 * 60;
 
 function istDateString(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', {
@@ -55,17 +58,41 @@ function isOvernightMarket(openTime, closeTime) {
   return timeToMinutes(closeTime) <= timeToMinutes(openTime);
 }
 
-/** Game date for main markets: calendar IST date after midnight. */
+/** Result date for main markets: before 02:00 AM IST is still the previous day. */
 function marketGameDateString(date = new Date()) {
-  return istDateString(date);
+  const cal = istDateString(date);
+  return istMinutes(date) < MARKET_RESET_MINUTES ? shiftIstDate(cal, -1) : cal;
 }
 
 /**
- * Per-market game date.
+ * Per-market result date. Rolls at 02:00 AM IST, or at close time for an
+ * overnight market that closes later than that.
+ */
+function marketGameDateForMarket(openTime, closeTime, date = new Date()) {
+  const cal = istDateString(date);
+  const rollMins = isOvernightMarket(openTime, closeTime)
+    ? Math.max(MARKET_RESET_MINUTES, timeToMinutes(closeTime))
+    : MARKET_RESET_MINUTES;
+  return istMinutes(date) < rollMins ? shiftIstDate(cal, -1) : cal;
+}
+
+/**
+ * Older admin apps send the calendar date. Between 12 AM and 2 AM that
+ * result day has not started, so map it to the live result day.
+ */
+function resolveResultDate(requested, openTime, closeTime, date = new Date()) {
+  const live = marketGameDateForMarket(openTime, closeTime, date);
+  if (!requested) return live;
+  const day = String(requested).slice(0, 10);
+  return day > live && day === istDateString(date) ? live : day;
+}
+
+/**
+ * Date a bid placed now belongs to.
  * Day markets: current calendar date after midnight.
  * Overnight markets: previous date until close time, then current date.
  */
-function marketGameDateForMarket(openTime, closeTime, date = new Date()) {
+function marketBidDateForMarket(openTime, closeTime, date = new Date()) {
   const cal = istDateString(date);
   if (
     isOvernightMarket(openTime, closeTime) &&
@@ -102,9 +129,9 @@ function istStamp(dateStr, minutes) {
   );
 }
 
-/** Main-market game day: 12:00 AM IST → next 12:00 AM IST */
+/** Main-market bid day: 12:00 AM IST → next 12:00 AM IST */
 function marketGameDayBounds(dateStr) {
-  const day = String(dateStr || marketGameDateString()).slice(0, 10);
+  const day = String(dateStr || istDateString()).slice(0, 10);
   const start = new Date(`${day}T00:00:00+05:30`);
   const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
   return { day, start, end };
@@ -116,7 +143,7 @@ function marketGameDayBounds(dateStr) {
  * Overnight: open time on game date → close time next morning.
  */
 function marketBidBounds(dateStr, openTime, closeTime) {
-  const day = String(dateStr || marketGameDateString()).slice(0, 10);
+  const day = String(dateStr || istDateString()).slice(0, 10);
   if (!isOvernightMarket(openTime, closeTime)) {
     return marketGameDayBounds(day);
   }
@@ -147,6 +174,8 @@ module.exports = {
   isOvernightMarket,
   marketGameDateString,
   marketGameDateForMarket,
+  marketBidDateForMarket,
+  resolveResultDate,
   isSlotMarketId,
   istDayBounds,
   marketGameDayBounds,

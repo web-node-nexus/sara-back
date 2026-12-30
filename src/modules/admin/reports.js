@@ -19,6 +19,13 @@ const {
 } = require('../../services/addMoneyEdits');
 const { syncBidLedgerAfterUpdate } = require('../../services/bidLedgerSync');
 const {
+  PL_KINDS,
+  kindClause,
+  loadPlCatalog,
+  plMarketOptions,
+  orderPlItems,
+} = require('../../services/profitLossMarkets');
+const {
   marketGameDateString,
   marketGameDateForMarket,
 } = require('../../utils/istDate');
@@ -63,8 +70,8 @@ router.get(
   requireRole('admin'),
   async (req, res, next) => {
     try {
-      const date = String(req.query.date || marketGameDateString()).slice(0, 10);
       const liveDate = marketGameDateString();
+      const date = require('../../utils/istDate').resolveResultDate(req.query.date);
       const rows = await query(
         `SELECT m.id, m.name, m.open_time AS openTimeRaw, m.close_time AS closeTimeRaw,
                 m.source, m.is_active AS isActive, m.sort_order AS sortOrder
@@ -429,6 +436,7 @@ router.get(
           marketId: z.string().optional(),
           session: z.enum(['all', 'open', 'close', 'open-close']).optional(),
           search: z.string().optional(),
+          kind: z.enum(PL_KINDS).optional(),
         })
         .parse(req.query);
 
@@ -439,6 +447,9 @@ router.get(
       const marketId = (q.marketId || '').trim();
       const session = q.session || 'open-close';
       const search = (q.search || '').trim();
+      // Older admin builds send no kind and keep the combined report.
+      const kind = q.kind || null;
+      const catalog = await loadPlCatalog(kind, date);
 
       // Resolve users for "Search For a User"
       let matchedUsers = [];
@@ -464,18 +475,16 @@ router.get(
         );
 
         if (!matchedUsers.length) {
-          const markets = await query(
-            `SELECT id, name FROM markets WHERE is_active = 1 AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed')) ORDER BY open_time IS NULL, open_time ASC, name ASC`
-          );
           return res.json({
             ok: true,
             date,
+            kind,
             session,
             search,
             matchedUsers: [],
             items: [],
             totals: { bidAmount: 0, winAmount: 0, pl: 0 },
-            markets: markets.map((m) => ({ id: m.id, name: m.name })),
+            markets: plMarketOptions(catalog),
           });
         }
 
@@ -508,10 +517,10 @@ router.get(
          WHERE b.created_at >= :startSql
            AND b.created_at < :endSql
            AND (:marketId = '' OR b.market_id = :marketId)
+           ${kindClause(kind, 'b.market_id')}
            ${userFilterSql}
            ${sessionClause}
-         GROUP BY b.market_id
-         ORDER BY bidAmount DESC, marketName ASC`,
+         GROUP BY b.market_id`,
         params
       );
 
@@ -523,6 +532,7 @@ router.get(
          FROM market_daily md
          LEFT JOIN markets m ON m.id = md.market_id
          WHERE md.result_date = :date
+           ${kindClause(kind, 'md.market_id')}
            AND (
              md.market_id LIKE 'starline-%'
              OR md.market_id LIKE 'jackpot-%'
@@ -573,6 +583,26 @@ router.get(
             resultDeclared: Number(d.resultDeclared) === 1,
           });
         }
+        if (kind === 'starline') {
+          // Starline slots have no daily row, so list every active slot.
+          for (const slot of catalog.values()) {
+            if (!slot.listed || byId.has(slot.id)) continue;
+            if (marketId && slot.id !== marketId) continue;
+            byId.set(slot.id, {
+              marketId: slot.id,
+              marketName: slot.name,
+              bidAmount: 0,
+              winAmount: 0,
+              pl: 0,
+              bidCount: 0,
+              openTime: slot.openTime,
+              closeTime: slot.closeTime,
+              scrapeTiming: null,
+              result: slot.result || null,
+              resultDeclared: !!slot.result,
+            });
+          }
+        }
         for (const b of bidAgg) {
           const meta = byId.get(b.marketId) || metaById.get(b.marketId);
           const bidAmount = money(b.bidAmount);
@@ -593,11 +623,8 @@ router.get(
           });
         }
         items = Array.from(byId.values());
-        items.sort((a, b) => {
-          if (b.bidAmount !== a.bidAmount) return b.bidAmount - a.bidAmount;
-          return String(a.marketName).localeCompare(String(b.marketName));
-        });
       }
+      items = orderPlItems(items, catalog);
 
       const totals = items.reduce(
         (acc, it) => {
@@ -609,13 +636,11 @@ router.get(
         { bidAmount: 0, winAmount: 0, pl: 0 }
       );
 
-      const markets = await query(
-        `SELECT id, name FROM markets WHERE is_active = 1 AND (id LIKE 'starline-%' OR id LIKE 'jackpot-%' OR source IN ('admin', 'seed')) ORDER BY open_time IS NULL, open_time ASC, name ASC`
-      );
 
       res.json({
         ok: true,
         date,
+        kind,
         session,
         search: search || '',
         dayStart: startSql,
@@ -628,7 +653,7 @@ router.get(
         })),
         items,
         totals,
-        markets: markets.map((m) => ({ id: m.id, name: m.name })),
+        markets: plMarketOptions(catalog),
       });
     } catch (err) {
       next(err);

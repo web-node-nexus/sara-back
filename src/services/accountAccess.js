@@ -7,6 +7,7 @@ const { columnExists, memoizeSchema } = require('./schemaUtils');
 
 const SUSPENDED_MESSAGE = 'Your account suspended';
 const PENDING_MESSAGE = 'Account pending admin approval';
+const DELETED_MESSAGE = 'Your account has been deleted';
 
 const ensureAccountAccessSchema = memoizeSchema(async () => {
   if (!(await columnExists('users', 'block_kind'))) {
@@ -38,6 +39,17 @@ function accessDenial(user) {
       error: 'ACCOUNT_SUSPENDED',
       message: SUSPENDED_MESSAGE,
     },
+  };
+}
+
+/**
+ * A validly signed player token whose user row is gone: the admin deleted the
+ * account. 403 keeps clients from treating it as an expired session.
+ */
+function deletedDenial() {
+  return {
+    status: 403,
+    body: { ok: false, error: 'ACCOUNT_DELETED', message: DELETED_MESSAGE },
   };
 }
 
@@ -82,6 +94,7 @@ module.exports = {
   PENDING_MESSAGE,
   ensureAccountAccessSchema,
   accessDenial,
+  deletedDenial,
   loadUserAccess,
   markSuspended,
   markPending,

@@ -3,6 +3,7 @@ const { z } = require('zod');
 const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const { sendChatPush } = require('../../services/pushNotifications');
+const { publishChatMessage } = require('../../services/chatLiveEvents');
 const {
   isUserSupportBlocked,
   getSupportBlock,
@@ -640,16 +641,32 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
     // Push notifications
     (async () => {
       try {
-        const names = await query(
-          `SELECT name FROM users WHERE id = :id LIMIT 1`,
-          { id: req.user.id }
-        );
+        const [names, providerIds] = await Promise.all([
+          query(`SELECT name FROM users WHERE id = :id LIMIT 1`, { id: req.user.id }),
+          senderRole === 'user' ? getAllProviderIds() : [],
+        ]);
         const pushTitle =
           names[0]?.name || (senderRole === 'user' ? 'Player' : 'Provider');
 
+        const playerChatOff =
+          senderRole === 'provider' &&
+          !supportPublicConfig(await getAppSettings()).supportChat;
+
+        publishChatMessage({
+          silent: playerChatOff,
+          threadId,
+          // Fallback polling sees the auto reply's id for this same message.
+          messageId: msg.autoReply?.id || msg.id,
+          senderRole,
+          senderId: req.user.id,
+          playerId: thread.user_id,
+          title: pushTitle,
+          preview,
+          userName: senderRole === 'user' ? pushTitle : '',
+        });
+
         if (senderRole === 'user') {
           // Broadcast to ALL active providers
-          const providerIds = await getAllProviderIds();
           await notifyProviders(providerIds, {
             title: pushTitle,
             body: preview,
@@ -657,6 +674,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
             senderRole,
             userId: req.user.id,
             userName: pushTitle,
+            messageId: msg.autoReply?.id || msg.id,
           });
         } else {
           await sendChatPush({
@@ -667,6 +685,7 @@ router.post('/threads/:threadId/messages', requireAuth, rejectIfPlayerSupportOff
             senderRole,
             userId: thread.user_id,
             userName: '',
+            messageId: msg.id,
           });
         }
       } catch (err) {

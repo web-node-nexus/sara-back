@@ -31,6 +31,7 @@ function parseBidNote(note) {
     gameType: parts[2] || '',
     session: parts[3] || '',
     numbers: parts[4] || '',
+    line: parts[5] || 'main',
   };
 }
 
@@ -102,7 +103,12 @@ async function loadBidsById(userId, rows) {
   const ids = [
     ...new Set(
       rows
-        .filter((r) => r.type === 'bid' && r.refId && String(r.refType || '') === 'bids')
+        .filter(
+          (r) =>
+            (r.type === 'bid' || r.type === 'win') &&
+            r.refId &&
+            String(r.refType || '') === 'bids'
+        )
         .map((r) => Number(r.refId))
         .filter((n) => n > 0)
     ),
@@ -195,7 +201,10 @@ function describeRow(r, ctx) {
   const currentBalance = money(r.balanceAfter);
   const previousBalance = money(currentBalance - signed);
   const parsedBid = parseBidNote(r.note);
-  const bid = ledgerType === 'bid' && r.refId ? ctx.bidsById[Number(r.refId)] || null : null;
+  const bid =
+    (ledgerType === 'bid' || ledgerType === 'win') && r.refId
+      ? ctx.bidsById[Number(r.refId)] || null
+      : null;
   const wr =
     ledgerType === 'withdraw' || String(r.refType || '') === 'withdraw_request'
       ? matchWithdraw(r, ctx.withdraws, ctx.usedWithdraw)
@@ -252,9 +261,15 @@ function describeRow(r, ctx) {
     title = 'Win Credit';
     badge = 'WIN';
     badgeTone = 'win';
-    details.push({ label: 'Amount', value: rs(amt) });
-    if (r.note) details.push({ label: 'Note', value: r.note });
-    details.push({ label: 'Status', value: 'credit' });
+    const sessionRaw = bid?.session || parsedBid?.session || '';
+    details.push(
+      { label: 'Bid Play', value: bid?.number || parsedBid?.numbers || '—' },
+      { label: 'Game', value: bid?.marketName || parsedBid?.market || '—' },
+      { label: 'Type', value: bid?.gameName || parsedBid?.gameType || '—' },
+      { label: 'Market', value: sessionLabel(sessionRaw) },
+      { label: 'Line', value: parsedBid?.line || 'main' },
+      { label: 'Status', value: 'credit' }
+    );
   } else if (ledgerType === 'adjust' && String(r.refType || '') === EDIT_REF_TYPE) {
     const edit = ctx.edits.byCorrection[Number(r.id)];
     title = 'Add Money Updated';

@@ -5,10 +5,12 @@ const { query } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const { notifyAdminActivity, sendAdminActivityPush } = require('../../services/pushNotifications');
 const { toIso } = require('../../utils/toIso');
+const { publishToUsers } = require('../../services/liveEvents');
 const {
   dedupePaymentRows,
   pruneDuplicatePayments,
   upsertPaymentMethod,
+  removePaymentMethod,
 } = require('../../utils/paymentMethods');
 const { loadPlayerDeposits } = require('../../services/playerDeposits');
 const { loadPlayerWithdrawals } = require('../../services/playerWithdrawals');
@@ -17,6 +19,7 @@ const {
   clearBlock,
   markSuspended,
 } = require('../../services/accountAccess');
+const { creditWelcomeBonus } = require('../../services/welcomeBonus');
 
 const router = express.Router();
 
@@ -188,9 +191,7 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
        VALUES (:loginId, :phone, :hash, :name, 'player', 'active')`,
       { loginId, phone, hash, name }
     );
-    await query(`INSERT INTO wallets (user_id, balance) VALUES (:id, 0)`, {
-      id: result.insertId,
-    });
+    const bonus = await creditWelcomeBonus(result.insertId);
 
     res.status(201).json({
       ok: true,
@@ -200,7 +201,7 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res, next) => {
         phone,
         loginId,
         status: 'active',
-        points: 0,
+        points: bonus.balance || 0,
       },
     });
   } catch (err) {
@@ -524,6 +525,9 @@ router.delete(
           activity: 'account_deleted',
         }).catch(() => undefined);
         await query(`DELETE FROM users WHERE id = :id`, { id });
+        publishToUsers([id], {
+          type: 'account_deleted',
+        });
       } else {
         await markSuspended(id);
         notifyAdminActivity(id, {
@@ -575,7 +579,7 @@ router.post(
         });
       }
 
-      const saved = await upsertPaymentMethod(id, body);
+      const saved = await upsertPaymentMethod(id, body, { actor: 'admin' });
 
       notifyAdminActivity(id, {
         title: saved.updated ? 'Payment details updated' : 'Payment details added',
@@ -605,11 +609,9 @@ router.delete(
   async (req, res, next) => {
     try {
       const uid = Number(req.params.id);
-      await query(
-        `DELETE FROM user_payment_methods
-         WHERE id = :pid AND user_id = :uid`,
-        { pid: Number(req.params.paymentId), uid }
-      );
+      await removePaymentMethod(uid, Number(req.params.paymentId), {
+        actor: 'admin',
+      });
       notifyAdminActivity(uid, {
         title: 'Payment details removed',
         body: 'Admin removed your payment details.',

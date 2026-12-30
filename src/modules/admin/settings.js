@@ -31,6 +31,20 @@ const {
   updateCalculatorGateSettings,
   logAttempt,
 } = require('../../services/calculatorGate');
+const { getDepositRuntime, getWithdrawRuntime } = require('../../services/paymentGateway');
+
+async function withLiveGateway(settings) {
+  const [deposit, withdraw] = await Promise.all([
+    getDepositRuntime(),
+    getWithdrawRuntime(),
+  ]);
+  return {
+    ...settings,
+    depositApiToken: settings.depositApiToken || deposit.apiKey || '',
+    depositRedirectUrl: settings.depositRedirectUrl || deposit.redirectUrl || '',
+    withdrawApiToken: settings.withdrawApiToken || withdraw.token || '',
+  };
+}
 
 const router = express.Router();
 
@@ -82,7 +96,7 @@ router.get(
   requireRole('admin'),
   async (_req, res, next) => {
     try {
-      const settings = await getAppSettings();
+      const settings = await withLiveGateway(await getAppSettings());
       res.json({ ok: true, settings });
     } catch (err) {
       next(err);
@@ -105,7 +119,7 @@ router.patch(
         })
         .parse(req.body);
 
-      const settings = await updateProfile(body);
+      const settings = await withLiveGateway(await updateProfile(body));
       res.json({ ok: true, settings, message: 'Profile updated' });
     } catch (err) {
       next(err);
@@ -125,7 +139,7 @@ router.patch(
           supportChatStatus: z.boolean().optional(),
         })
         .parse(req.body);
-      const settings = await updateSupportChatSettings(body);
+      const settings = await withLiveGateway(await updateSupportChatSettings(body));
       res.json({
         ok: true,
         settings,
@@ -147,7 +161,9 @@ router.patch(
         .object({
           welcomeBonus: z.number().min(0).max(1000000).optional(),
           gameStatus: z.boolean().optional(),
+          gamePlayOff: z.boolean().optional(),
           autoApprove: z.boolean().optional(),
+          registrationOpen: z.boolean().optional(),
           autoResult: z.boolean().optional(),
           disawarAutoResult: z.boolean().optional(),
           starlineAutoResult: z.boolean().optional(),
@@ -155,7 +171,7 @@ router.patch(
         })
         .parse(req.body);
 
-      const settings = await updateAppSettings(body);
+      const settings = await withLiveGateway(await updateAppSettings(body));
       res.json({ ok: true, settings });
     } catch (err) {
       next(err);
@@ -175,7 +191,7 @@ router.patch(
           autoDepositText: z.string().max(4000).optional(),
         })
         .parse(req.body);
-      const settings = await updateDepositAuto(body);
+      const settings = await withLiveGateway(await updateDepositAuto(body));
       res.json({ ok: true, settings, message: 'Auto deposit updated' });
     } catch (err) {
       next(err);
@@ -195,7 +211,7 @@ router.patch(
           maxDeposit: z.number().min(1).max(1000000),
         })
         .parse(req.body);
-      const settings = await updateDepositLimits(body);
+      const settings = await withLiveGateway(await updateDepositLimits(body));
       res.json({ ok: true, settings, message: 'Deposit limits updated' });
     } catch (err) {
       next(err);
@@ -215,7 +231,7 @@ router.patch(
           merchantName: z.string().max(120).optional(),
         })
         .parse(req.body);
-      const settings = await updateMerchant(body);
+      const settings = await withLiveGateway(await updateMerchant(body));
       res.json({ ok: true, settings, message: 'Merchant info updated' });
     } catch (err) {
       next(err);
@@ -231,12 +247,32 @@ router.patch(
     try {
       const body = z
         .object({
-          depositGateway: z.enum(['imb', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit']),
+          depositGateway: z.enum([
+            'imb',
+            'merchant_upi',
+            'nxt',
+            'primepay',
+            'zakopay',
+            'tpipay',
+            'webit',
+          ]),
           depositApiToken: z.string().max(255).optional(),
           depositRedirectUrl: z.string().max(500).optional(),
+          depositMerchantUpi: z.string().max(120).optional(),
         })
         .parse(req.body);
-      const settings = await updateDepositGateway(body);
+      const { isValidUpiId } = require('../payments/merchantUpi');
+      if (body.depositGateway === 'merchant_upi') {
+        const upi = String(body.depositMerchantUpi || '').trim();
+        if (!isValidUpiId(upi)) {
+          return res.status(400).json({
+            ok: false,
+            error: 'INVALID_UPI',
+            message: 'Enter a valid merchant UPI ID, for example name@bank',
+          });
+        }
+      }
+      const settings = await withLiveGateway(await updateDepositGateway(body));
       res.json({ ok: true, settings, message: 'Payment gateway updated' });
     } catch (err) {
       next(err);
@@ -259,7 +295,7 @@ router.patch(
           offlineTips: z.string().max(4000).optional(),
         })
         .parse(req.body);
-      const settings = await updateOfflinePayment(body);
+      const settings = await withLiveGateway(await updateOfflinePayment(body));
       res.json({ ok: true, settings, message: 'Offline payment updated' });
     } catch (err) {
       next(err);
@@ -287,7 +323,7 @@ router.patch(
           withdrawPlayDays: z.array(z.enum(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'])).optional(),
         })
         .parse(req.body);
-      const settings = await updateWithdrawSettings(body);
+      const settings = await withLiveGateway(await updateWithdrawSettings(body));
       res.json({ ok: true, settings, message: 'Withdrawal settings updated' });
     } catch (err) {
       next(err);
@@ -307,7 +343,7 @@ router.patch(
           withdrawApiToken: z.string().max(255).optional(),
         })
         .parse(req.body);
-      const settings = await updateWithdrawGateway(body);
+      const settings = await withLiveGateway(await updateWithdrawGateway(body));
       res.json({ ok: true, settings, message: 'Payout gateway updated' });
     } catch (err) {
       next(err);
@@ -330,7 +366,7 @@ router.patch(
           paytm: z.boolean(),
         })
         .parse(req.body);
-      const settings = await updateWithdrawPaymentMethods(body);
+      const settings = await withLiveGateway(await updateWithdrawPaymentMethods(body));
       res.json({ ok: true, settings, message: 'Payment methods updated' });
     } catch (err) {
       next(err);
@@ -345,7 +381,7 @@ router.patch(
   async (req, res, next) => {
     try {
       const body = z.object({ withdrawTerms: z.string().max(8000) }).parse(req.body);
-      const settings = await updateWithdrawTerms(body.withdrawTerms);
+      const settings = await withLiveGateway(await updateWithdrawTerms(body.withdrawTerms));
       res.json({ ok: true, settings, message: 'Withdrawal terms updated' });
     } catch (err) {
       next(err);
@@ -373,7 +409,7 @@ router.patch(
           message: 'Min bid must be less than max bid amount',
         });
       }
-      const settings = await updateBidSettings(body);
+      const settings = await withLiveGateway(await updateBidSettings(body));
       res.json({ ok: true, settings, message: 'Bid settings updated' });
     } catch (err) {
       next(err);
@@ -444,7 +480,7 @@ router.patch(
           videoUrl: z.string().max(500).optional(),
         })
         .parse(req.body);
-      const settings = await updateHowToPlayVideo(body.videoUrl || '');
+      const settings = await withLiveGateway(await updateHowToPlayVideo(body.videoUrl || ''));
       res.json({
         ok: true,
         settings,
@@ -518,7 +554,7 @@ router.post(
           console.error('[howtoplay] media_files insert:', insertErr.message);
         }
       }
-      const settings = await updateHowToPlayVideo(publicUrl);
+      const settings = await withLiveGateway(await updateHowToPlayVideo(publicUrl));
       res.status(201).json({
         ok: true,
         settings,

@@ -5,11 +5,12 @@ const cache = require('../../config/redis');
 const {
   marketGameDateString,
   marketGameDateForMarket,
+  marketBidDateForMarket,
   istWeekdayKey,
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
 const { isListedMarket } = require('../../utils/listedMarkets');
-const { listChartHistory } = require('../../services/marketCharts');
+const { getPublicChart } = require('../../services/marketCharts');
 
 const router = express.Router();
 
@@ -48,10 +49,6 @@ function formatAmPm(timeStr) {
   return `${String(hr).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`;
 }
 
-function todayKey() {
-  return istWeekdayKey(marketGameDateString());
-}
-
 function playsToday(playDays, dayKey) {
   if (playDays == null || String(playDays).trim() === '') return true;
   const parts = String(playDays)
@@ -69,7 +66,6 @@ router.get('/', requireAuth, async (req, res, next) => {
       return res.json({ ok: true, items: cached, cached: true, serverNowMs });
     }
 
-    const dayKey = todayKey();
     // Only admin/seed markets. Scrape fills results when the name matches.
     const rows = await query(
       `SELECT id, name, open_time AS openTimeRaw, close_time AS closeTimeRaw,
@@ -95,12 +91,30 @@ router.get('/', requireAuth, async (req, res, next) => {
       (dailyRows || []).map((d) => [`${d.marketId}|${d.resultDate}`, d.result])
     );
 
+    // Keep a market listed while its result is still shown or its bid day is open.
     const items = rows
-      .filter((r) => playsToday(r.playDays, dayKey))
+      .filter(
+        (r) =>
+          playsToday(
+            r.playDays,
+            istWeekdayKey(marketGameDateForMarket(r.openTimeRaw, r.closeTimeRaw))
+          ) ||
+          playsToday(
+            r.playDays,
+            istWeekdayKey(marketBidDateForMarket(r.openTimeRaw, r.closeTimeRaw))
+          )
+      )
       .map((r, index) => {
         const gameDate = marketGameDateForMarket(r.openTimeRaw, r.closeTimeRaw);
+        const bidDate = marketBidDateForMarket(r.openTimeRaw, r.closeTimeRaw);
         const dailyResult = dailyByKey.get(`${r.id}|${gameDate}`) || null;
-        const parsed = parseMatkaResult(dailyResult || r.result);
+        // hasOpen/hasClose lock bidding, so they follow the bid day. Between
+        // 12 AM and 2 AM the shown result is yesterday's and must not lock.
+        const parsed = parseMatkaResult(
+          gameDate === bidDate
+            ? dailyResult || r.result
+            : dailyByKey.get(`${r.id}|${bidDate}`) || null
+        );
         return {
           id: r.id,
           name: r.name,
@@ -116,6 +130,7 @@ router.get('/', requireAuth, async (req, res, next) => {
           index: index + 1,
           isActive: !!r.isActive,
           gameDate,
+          bidDate,
           hasOpen: parsed.hasOpen,
           hasClose: parsed.hasClose,
         };
@@ -177,7 +192,7 @@ router.get('/:id/results', requireAuth, async (req, res, next) => {
     // Old apps request 400; charts need years of panel history.
     const requested = Number(req.query.limit) || 0;
     const limit = requested > 0 && requested < 400 ? requested : 5000;
-    const rows = await listChartHistory(marketId, limit);
+    const rows = await getPublicChart(marketId, limit);
     res.json({ ok: true, marketId, items: rows });
   } catch (err) {
     next(err);

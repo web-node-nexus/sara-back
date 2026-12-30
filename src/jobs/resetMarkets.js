@@ -1,5 +1,5 @@
 /**
- * Main-market daily reset at 12:00 AM IST.
+ * Main-market daily reset at 02:00 AM IST.
  * - Clears live result on scrape / seed / admin markets
  * - Keeps market_daily, bids, charts, and market rows
  * - Then scrapes so the new game day list can refresh
@@ -86,7 +86,7 @@ async function clearLiveMarketResults() {
   await cache.del('markets:v3');
 }
 
-/** After an overnight market closes, drop yesterday's live result so today's play can start. */
+/** Drop yesterday's live result for overnight markets that close after the 2 AM reset. */
 async function clearFinishedOvernightLiveResults() {
   const rows = await query(
     `SELECT id, open_time AS openTime, close_time AS closeTime, result
@@ -101,7 +101,11 @@ async function clearFinishedOvernightLiveResults() {
       if (!isOvernightMarket(row.openTime, row.closeTime)) return false;
       const closeMins = timeToMinutes(row.closeTime);
       const openMins = timeToMinutes(row.openTime);
-      return nowMins >= closeMins && nowMins < openMins;
+      return (
+        closeMins > MARKET_RESET_MINUTES &&
+        nowMins >= closeMins &&
+        nowMins < openMins
+      );
     })
     .map((row) => row.id);
   if (!ids.length) return;
@@ -132,7 +136,9 @@ async function resetLiveMarketsIfDue({ scrape } = {}) {
     const gameDate = marketGameDateString();
     const last = await lastResetGameDate();
 
-    if (last === gameDate) {
+    // `last` can be ahead only if the old midnight reset already ran before
+    // this deploy. Leave the board alone; the scraper refills it.
+    if (last && last >= gameDate) {
       await clearFinishedOvernightLiveResults();
       return { skipped: true, reason: 'already-reset', gameDate };
     }
@@ -197,14 +203,14 @@ function startMarketResetJob(scrapeAndStore) {
   run();
 
   cron.schedule(
-    '0 0 * * *',
+    `${MARKET_RESET_MINUTES % 60} ${Math.floor(MARKET_RESET_MINUTES / 60)} * * *`,
     () => {
       run();
     },
     { timezone: 'Asia/Kolkata' }
   );
 
-  // Catch a missed midnight tick if the process was down.
+  // Catch a missed 2 AM tick if the process was down.
   cron.schedule(
     '*/2 * * * *',
     () => {
@@ -213,7 +219,7 @@ function startMarketResetJob(scrapeAndStore) {
     { timezone: 'Asia/Kolkata' }
   );
 
-  console.log('[market-reset] Scheduled: 12:00 AM IST daily (history kept)');
+  console.log('[market-reset] Scheduled: 02:00 AM IST daily (history kept)');
 }
 
 module.exports = {

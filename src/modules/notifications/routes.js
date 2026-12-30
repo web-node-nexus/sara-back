@@ -10,7 +10,31 @@ const {
 const { setUserNotificationsEnabled } = require('../../services/userNotificationPrefs');
 const { alertStateFor } = require('../../services/notificationAccess');
 
+const { waitForEvents } = require('../../services/liveEvents');
+
 const router = express.Router();
+
+/** Long-poll feed of chat, result, call and account events for open apps. */
+router.get(
+  '/live',
+  requireAuth,
+  requireRole('player', 'provider', 'admin'),
+  async (req, res, next) => {
+    try {
+      const { cursor } = z
+        .object({ cursor: z.string().max(40).optional() })
+        .parse(req.query || {});
+      const controller = new AbortController();
+      res.on('close', () => controller.abort());
+      const out = await waitForEvents(req.user, cursor, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      res.set('Cache-Control', 'no-store');
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.get(
   '/preferences',

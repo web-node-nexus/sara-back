@@ -35,7 +35,13 @@ const {
   markConnected,
   refreshCall,
   touchParticipant,
+  signHeartbeatToken,
+  verifyHeartbeatToken,
+  settleWithin,
+  endPreviousCallsBy,
+  busyUserIds,
 } = require('../../services/callLifecycle');
+const { publishToUsers } = require('../../services/liveEvents');
 
 const router = express.Router();
 
@@ -77,9 +83,16 @@ async function participantCall(req, res) {
   return call;
 }
 
+const PRUNE_EVERY_MS = 60 * 1000;
+const lastPrune = new Map();
+
 async function pruneStaleIncoming(userId) {
   const admin = getFirebaseAdmin();
   if (!admin || !userId) return;
+  const now = Date.now();
+  if (now - (lastPrune.get(userId) || 0) < PRUNE_EVERY_MS) return;
+  if (lastPrune.size > 5000) lastPrune.clear();
+  lastPrune.set(userId, now);
   try {
     const snap = await admin.database().ref(`incoming/${userId}`).get();
     const val = snap.val() || {};
@@ -270,6 +283,35 @@ router.get('/history', requireAuth, requireRole('provider', 'admin'), async (req
   }
 });
 
+/**
+ * Staff member to ring for a player's call. Providers who switched
+ * notifications off never ring. The thread's own provider wins unless they
+ * are busy and someone else is free.
+ */
+async function pickProvider(preferred) {
+  await ensureNotificationsEnabledColumn();
+  const [providers, busy] = await Promise.all([
+    query(
+      `SELECT id FROM users
+       WHERE role = 'provider' AND status = 'active'
+         AND COALESCE(notifications_enabled, 1) = 1
+       ORDER BY id ASC`
+    ),
+    busyUserIds(),
+  ]);
+  let first = null;
+  if (preferred && (await canRing(preferred))) {
+    const rows = await query(
+      `SELECT id FROM users WHERE id = :id AND status = 'active'
+         AND role IN ('provider', 'admin') LIMIT 1`,
+      { id: preferred }
+    );
+    first = rows[0]?.id || null;
+  }
+  const candidates = [first, ...providers.map((p) => p.id)].filter(Boolean);
+  return candidates.find((id) => !busy.has(Number(id))) || candidates[0] || null;
+}
+
 router.post('/', requireAuth, async (req, res, next) => {
   try {
     await ensureCallSignalingSchema();
@@ -324,19 +366,8 @@ router.post('/', requireAuth, async (req, res, next) => {
       if (thread.user_id !== req.user.id) {
         return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
       }
-      // Providers who switched notifications off must not ring.
-      const preferred = thread.claimed_provider_id || thread.provider_id || null;
-      calleeId = preferred && (await canRing(preferred)) ? preferred : null;
-      if (!calleeId) {
-        await ensureNotificationsEnabledColumn();
-        const providers = await query(
-          `SELECT id FROM users
-           WHERE role = 'provider' AND status = 'active'
-             AND COALESCE(notifications_enabled, 1) = 1
-           ORDER BY id ASC LIMIT 1`
-        );
-        calleeId = providers[0]?.id || null;
-      }
+      await endPreviousCallsBy(callerId);
+      calleeId = await pickProvider(thread.claimed_provider_id || thread.provider_id || null);
       if (!calleeId) {
         return res.status(400).json({
           ok: false,
@@ -346,6 +377,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       }
     } else if (isProvider) {
       calleeId = thread.user_id;
+      await endPreviousCallsBy(callerId);
       if (!(await canRing(calleeId))) {
         return res.status(409).json({
           ok: false,
@@ -402,14 +434,13 @@ router.post('/', requireAuth, async (req, res, next) => {
       }
     );
 
+    publishToUsers([calleeId], { type: 'incoming_call', ...invite });
+
     // RTDB invite + call room (best-effort — used for WebRTC signaling)
     const admin = getFirebaseAdmin();
-    if (admin) {
+    const writeRealtime = async () => {
+      if (!admin) return;
       try {
-        await admin
-          .database()
-          .ref(`incoming/${calleeId}/${callId}`)
-          .set(invite);
         await admin.database().ref(`calls/${callId}`).set({
           meta: {
             callId,
@@ -423,12 +454,16 @@ router.post('/', requireAuth, async (req, res, next) => {
           answer: null,
           candidates: {},
         });
+        await admin
+          .database()
+          .ref(`incoming/${calleeId}/${callId}`)
+          .set(invite);
       } catch (err) {
         console.error('[call] rtdb invite:', err.message);
       }
-    }
+    };
 
-    await sendCallPush({
+    const push = sendCallPush({
       recipientUserId: calleeId,
       title: 'Incoming call',
       body: `${caller?.name || 'Someone'} calling…`,
@@ -439,6 +474,8 @@ router.post('/', requireAuth, async (req, res, next) => {
       ringTimeoutMs: RING_TIMEOUT_MS,
       declineToken: signDeclineToken(callId, calleeId),
     }).catch((err) => console.error('[call] push:', err.message));
+    // The caller's screen must not wait on Firebase.
+    await settleWithin(Promise.all([writeRealtime(), push]));
 
     res.status(201).json({
       ok: true,
@@ -451,6 +488,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       ringTimeoutMs: RING_TIMEOUT_MS,
       media: media || 'webrtc',
       agora: media === 'agora' ? agoraCredentials({ callId, uid: callerId }) : undefined,
+      heartbeatToken: signHeartbeatToken(callId, callerId),
       iceServers: media === 'agora' ? [] : await getIceServers(),
       databaseURL:
         process.env.FIREBASE_DATABASE_URL ||
@@ -461,13 +499,19 @@ router.post('/', requireAuth, async (req, res, next) => {
   }
 });
 
-async function syncAnswered(call) {
+function syncAnswered(call) {
+  return settleWithin(writeAnswered(call));
+}
+
+async function writeAnswered(call) {
   const admin = getFirebaseAdmin();
   if (!admin) return;
+  const latest = await loadCall(call.callId);
+  if (!latest || latest.loggedAt) return;
   await admin
     .database()
     .ref(`calls/${call.callId}/meta`)
-    .update({ status: call.status, updatedAt: Date.now() })
+    .update({ status: latest.status, updatedAt: Date.now() })
     .catch(() => null);
   await admin
     .database()
@@ -526,6 +570,34 @@ router.post('/:callId/push-decline', async (req, res, next) => {
       byUserId: call.calleeId,
     });
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Heartbeat from the native call service. It keeps running while JS timers
+ * are paused (screen off, app in background).
+ */
+router.post('/:callId/heartbeat', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        userId: z.coerce.number().int().positive(),
+        token: z.string().min(16).max(128),
+      })
+      .parse(req.body || {});
+    const callId = String(req.params.callId || '');
+    if (!verifyHeartbeatToken(callId, body.userId, body.token)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const call = await loadCall(callId);
+    if (!call || !isParticipant(call, body.userId)) {
+      return res.status(404).json({ ok: false, error: 'NOT_FOUND' });
+    }
+    await touchParticipant(call, body.userId);
+    const current = (await refreshCall(callId)) || call;
+    res.json({ ok: true, status: current.status, endReason: current.endReason || null });
   } catch (err) {
     next(err);
   }
@@ -629,6 +701,7 @@ router.get('/:callId/agora', requireAuth, async (req, res, next) => {
       ok: true,
       ...agoraCredentials({ callId: call.callId, uid: req.user.id }),
       peerUid: Number(peerUid),
+      heartbeatToken: signHeartbeatToken(call.callId, req.user.id),
     });
   } catch (err) {
     next(err);

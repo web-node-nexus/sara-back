@@ -1,5 +1,6 @@
 const { query } = require('../config/db');
 const cache = require('../config/redis');
+const { columnExists, memoizeSchema } = require('./schemaUtils');
 
 const CACHE_KEY = 'app:settings';
 
@@ -13,7 +14,9 @@ const DEFAULTS = {
   howToPlayVideoUrl: '',
   welcomeBonus: 0,
   gameStatus: true,
+  gamePlayOff: false,
   autoApprove: true,
+  registrationOpen: true,
   autoResult: true,
   disawarAutoResult: true,
   starlineAutoResult: true,
@@ -49,6 +52,7 @@ const DEFAULTS = {
   depositGateway: 'imb',
   depositApiToken: '',
   depositRedirectUrl: '',
+  depositMerchantUpi: '',
   withdrawGateway: 'imb',
   withdrawApiToken: '',
   withdrawPlayDays: 'Mon,Tue,Wed,Thu,Fri,Sat,Sun',
@@ -84,7 +88,7 @@ function mapPaymentMethods(raw) {
   };
 }
 
-const GATEWAYS = ['imb', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit'];
+const GATEWAYS = ['imb', 'merchant_upi', 'nxt', 'primepay', 'zakopay', 'tpipay', 'webit'];
 const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 function normalizeGateway(val) {
@@ -130,7 +134,10 @@ function mapRow(row) {
     howToPlayVideoUrl: row.how_to_play_video_url || '',
     welcomeBonus: Number(row.welcome_bonus || 0),
     gameStatus: !!row.game_status,
+    gamePlayOff: !!row.game_play_off,
     autoApprove: !!row.auto_approve,
+    registrationOpen:
+      row.registration_open == null ? true : !!row.registration_open,
     autoResult: !!row.auto_result,
     disawarAutoResult: !!row.disawar_auto_result,
     starlineAutoResult:
@@ -162,6 +169,7 @@ function mapRow(row) {
     depositGateway: normalizeGateway(row.deposit_gateway),
     depositApiToken: row.deposit_api_token || '',
     depositRedirectUrl: row.deposit_redirect_url || '',
+    depositMerchantUpi: row.deposit_merchant_upi || '',
     withdrawGateway: normalizeGateway(row.withdraw_gateway),
     withdrawApiToken: row.withdraw_api_token || '',
     withdrawPlayDays: normalizePlayDays(row.withdraw_play_days),
@@ -193,6 +201,7 @@ async function ensurePaymentSettingColumns() {
     ['deposit_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
     ['deposit_api_token', 'VARCHAR(255) NULL'],
     ['deposit_redirect_url', 'VARCHAR(500) NULL'],
+    ['deposit_merchant_upi', 'VARCHAR(120) NULL'],
     ['withdraw_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
     ['withdraw_api_token', 'VARCHAR(255) NULL'],
     ['withdraw_play_days', `VARCHAR(64) NOT NULL DEFAULT 'Mon,Tue,Wed,Thu,Fri,Sat,Sun'`],
@@ -245,6 +254,30 @@ async function ensureSupportChatColumns() {
   }
 }
 
+const ensureGamePlayOffColumn = memoizeSchema(async () => {
+  if (await columnExists('app_settings', 'game_play_off')) return;
+  try {
+    await query(
+      `ALTER TABLE app_settings
+         ADD COLUMN game_play_off TINYINT(1) NOT NULL DEFAULT 0`
+    );
+  } catch (err) {
+    if (err.code !== 'ER_DUP_FIELDNAME') throw err;
+  }
+});
+
+const ensureRegistrationOpenColumn = memoizeSchema(async () => {
+  if (await columnExists('app_settings', 'registration_open')) return;
+  try {
+    await query(
+      `ALTER TABLE app_settings
+         ADD COLUMN registration_open TINYINT(1) NOT NULL DEFAULT 1`
+    );
+  } catch (err) {
+    if (err.code !== 'ER_DUP_FIELDNAME') throw err;
+  }
+});
+
 async function getAppSettings() {
   const cached = await cache.get(CACHE_KEY);
   if (cached) return cached;
@@ -268,6 +301,17 @@ async function getAppSettings() {
     await ensurePaymentSettingColumns();
   } catch (err) {
     console.error('[settings] payment columns:', err.message);
+  }
+
+  try {
+    await ensureGamePlayOffColumn();
+  } catch (err) {
+    console.error('[settings] game_play_off column:', err.message);
+  }
+  try {
+    await ensureRegistrationOpenColumn();
+  } catch (err) {
+    console.error('[settings] registration_open column:', err.message);
   }
 
   const rows = await query(`SELECT * FROM app_settings WHERE id = 1 LIMIT 1`);
@@ -318,9 +362,21 @@ async function updateAppSettings(fields) {
     sets.push('game_status = :gameStatus');
     params.gameStatus = fields.gameStatus ? 1 : 0;
   }
+  if (fields.gamePlayOff !== undefined) {
+    await ensureGamePlayOffColumn();
+    await query(`INSERT IGNORE INTO app_settings (id) VALUES (1)`);
+    sets.push('game_play_off = :gamePlayOff');
+    params.gamePlayOff = fields.gamePlayOff ? 1 : 0;
+  }
   if (fields.autoApprove !== undefined) {
     sets.push('auto_approve = :autoApprove');
     params.autoApprove = fields.autoApprove ? 1 : 0;
+  }
+  if (fields.registrationOpen !== undefined) {
+    await ensureRegistrationOpenColumn();
+    await query(`INSERT IGNORE INTO app_settings (id) VALUES (1)`);
+    sets.push('registration_open = :registrationOpen');
+    params.registrationOpen = fields.registrationOpen ? 1 : 0;
   }
   if (fields.autoResult !== undefined) {
     sets.push('auto_result = :autoResult');
@@ -380,16 +436,22 @@ async function updateDepositGateway(fields) {
     fields.depositApiToken != null && String(fields.depositApiToken).trim()
       ? String(fields.depositApiToken).trim()
       : current.depositApiToken || null;
+  const merchantUpi =
+    fields.depositMerchantUpi != null
+      ? String(fields.depositMerchantUpi).trim()
+      : current.depositMerchantUpi || '';
   await query(
     `UPDATE app_settings SET
        deposit_gateway = :gateway,
        deposit_api_token = :token,
-       deposit_redirect_url = :redirect
+       deposit_redirect_url = :redirect,
+       deposit_merchant_upi = :merchantUpi
      WHERE id = 1`,
     {
       gateway: normalizeGateway(fields.depositGateway),
       token,
       redirect: fields.depositRedirectUrl?.trim() || null,
+      merchantUpi: merchantUpi || null,
     }
   );
   await invalidateCache();
@@ -726,13 +788,14 @@ async function updateBidSettings(fields) {
 }
 
 function bidPublicConfig(settings) {
-  const canBid = !!settings.bidStatus && !!settings.gameStatus;
+  const gamesOpen = !!settings.gameStatus && !settings.gamePlayOff;
+  const canBid = !!settings.bidStatus && gamesOpen;
   return {
     status: settings.bidStatus,
     minBid: settings.minBid,
     maxBid: settings.maxBid,
     canBid,
-    gameStatus: settings.gameStatus,
+    gameStatus: gamesOpen,
   };
 }
 
@@ -744,7 +807,7 @@ function validateBidPoints(settings, points) {
       code: 'BIDS_DISABLED',
     };
   }
-  if (!settings.gameStatus) {
+  if (!settings.gameStatus || settings.gamePlayOff) {
     return {
       ok: false,
       message: 'Games are temporarily disabled',

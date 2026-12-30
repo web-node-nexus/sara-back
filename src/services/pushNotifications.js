@@ -14,6 +14,8 @@ const { ensureCallSchema } = require('./callSchema');
 const { ensureNotificationsEnabledColumn } = require('./userNotificationPrefs');
 const { canNotify, canRing } = require('./notificationAccess');
 const { isListedMarket } = require('../utils/listedMarkets');
+const cache = require('../config/redis');
+const { publishToAudience } = require('./liveEvents');
 
 let firebaseAdmin = null;
 let initAttempted = false;
@@ -74,7 +76,16 @@ function headsUpChannel(channelId) {
   return map[channelId] || 'account_max';
 }
 
+/**
+ * FCM holds a notification back while it downloads the attached image, so
+ * time-critical alerts (chat, results, calls) go out without one.
+ */
+function imageFor(channelId) {
+  return headsUpChannel(channelId) === 'account_max' ? brandImageUrl() : '';
+}
+
 function highPriorityAndroid(channelId, extra = {}) {
+  const imageUrl = imageFor(channelId);
   return {
     priority: 'high',
     ttl: 60 * 60 * 1000,
@@ -86,7 +97,7 @@ function highPriorityAndroid(channelId, extra = {}) {
       defaultSound: true,
       defaultVibrateTimings: true,
       notificationCount: 1,
-      ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
       ...extra,
     },
   };
@@ -129,12 +140,62 @@ async function deactivateInvalidTokens(tokens, responses) {
       invalidTokens.push(tokens[idx]);
     }
   });
-  for (const token of invalidTokens) {
-    await query(
-      `UPDATE device_tokens SET is_active = 0 WHERE token = :token`,
-      { token }
-    );
+  if (!invalidTokens.length) return;
+  const params = Object.fromEntries(invalidTokens.map((t, i) => [`t${i}`, t]));
+  const list = invalidTokens.map((_, i) => `:t${i}`).join(',');
+  await query(`UPDATE device_tokens SET is_active = 0 WHERE token IN (${list})`, params);
+}
+
+const TRANSIENT_FCM_ERRORS = new Set([
+  'messaging/internal-error',
+  'messaging/server-unavailable',
+  'messaging/unknown-error',
+  'app/network-error',
+  'app/network-timeout',
+]);
+const RETRY_DELAYS_MS = [400, 1500];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Multicast with a short retry for transient FCM failures. */
+async function deliver(admin, tokens, message, label) {
+  let pending = tokens;
+  let sent = 0;
+  let lastError = null;
+  for (let attempt = 0; pending.length && attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1]);
+    try {
+      const result = await admin
+        .messaging()
+        .sendEachForMulticast({ ...message, tokens: pending });
+      sent += result.successCount;
+      deactivateInvalidTokens(pending, result.responses).catch((err) =>
+        console.error('[fcm] token cleanup:', err.message)
+      );
+      const retry = [];
+      result.responses.forEach((resp, idx) => {
+        if (!resp.error) return;
+        lastError = resp.error;
+        if (TRANSIENT_FCM_ERRORS.has(resp.error.code)) retry.push(pending[idx]);
+      });
+      pending = retry;
+    } catch (err) {
+      lastError = err;
+      if (!TRANSIENT_FCM_ERRORS.has(err.code)) break;
+    }
   }
+  if (lastError) {
+    console.warn(`[fcm] ${label}: ${lastError.code || ''} ${lastError.message || ''}`);
+  }
+  return { sent, failed: tokens.length - sent };
+}
+
+/** Fetch the FCM access token at boot so the first push is not delayed. */
+function warmUpPush() {
+  const admin = getFirebaseAdmin();
+  if (!admin) return;
+  Promise.resolve()
+    .then(() => admin.app().options.credential.getAccessToken())
+    .catch((err) => console.warn('[fcm] warm-up failed:', err.message));
 }
 
 /**
@@ -149,13 +210,13 @@ async function sendToUser({
   androidPriority = 'high',
   kind = 'admin',
 }) {
-  if (!(await canNotify(recipientUserId, kind))) {
-    return { sent: 0, skipped: 'disabled' };
-  }
   const admin = getFirebaseAdmin();
+  const [allowed, tokens] = await Promise.all([
+    canNotify(recipientUserId, kind),
+    admin ? getActiveTokensForUser(recipientUserId) : [],
+  ]);
+  if (!allowed) return { sent: 0, skipped: 'disabled' };
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
-
-  const tokens = await getActiveTokensForUser(recipientUserId);
   if (!tokens.length) return { sent: 0, skipped: 'no_tokens' };
 
   const stringData = {};
@@ -164,12 +225,12 @@ async function sendToUser({
     stringData[k] = String(v);
   }
 
+  const imageUrl = imageFor(channelId);
   const payload = {
-    tokens,
     notification: {
       title: title || 'SARA 555',
       body: body || '',
-      ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
     },
     data: stringData,
     android: {
@@ -179,17 +240,10 @@ async function sendToUser({
     apns: highPriorityApns(),
   };
 
-  try {
-    const result = await admin.messaging().sendEachForMulticast(payload);
-    await deactivateInvalidTokens(tokens, result.responses);
-    console.log(
-      `[fcm] Sent ${result.successCount}/${tokens.length} → user ${recipientUserId} (${stringData.type || 'generic'})`
-    );
-    return { sent: result.successCount, failed: result.failureCount };
-  } catch (err) {
-    console.error('[fcm] send failed:', err.message);
-    return { sent: 0, error: err.message };
-  }
+  const label = `user ${recipientUserId} (${stringData.type || 'generic'})`;
+  const result = await deliver(admin, tokens, payload, label);
+  console.log(`[fcm] Sent ${result.sent}/${tokens.length} → ${label}`);
+  return result;
 }
 
 /**
@@ -203,6 +257,7 @@ async function sendChatPush({
   senderRole,
   userId,
   userName,
+  messageId,
 }) {
   return sendToUser({
     recipientUserId,
@@ -213,6 +268,9 @@ async function sendChatPush({
     data: {
       type: 'chat',
       threadId,
+      messageId: messageId || '',
+      title: title || 'New message',
+      preview: body || 'You have a new message',
       senderRole: senderRole || '',
       userId: userId || '',
       userName: userName || '',
@@ -443,31 +501,23 @@ async function sendToTokenList({
     stringData[k] = String(v);
   }
 
-  let sent = 0;
-  let failed = 0;
-  for (let i = 0; i < list.length; i += 500) {
-    const chunk = list.slice(i, i + 500);
-    try {
-      const result = await admin.messaging().sendEachForMulticast({
-        tokens: chunk,
-        notification: {
-          title: title || 'SARA 555',
-          body: body || '',
-          ...(brandImageUrl() ? { imageUrl: brandImageUrl() } : {}),
-        },
-        data: stringData,
-        android: highPriorityAndroid(channelId),
-        apns: highPriorityApns(),
-      });
-      await deactivateInvalidTokens(chunk, result.responses);
-      sent += result.successCount;
-      failed += result.failureCount;
-    } catch (err) {
-      console.error('[fcm] multicast failed:', err.message);
-      failed += chunk.length;
-    }
-  }
-  return { sent, failed };
+  const imageUrl = imageFor(channelId);
+  const message = {
+    notification: {
+      title: title || 'SARA 555',
+      body: body || '',
+      ...(imageUrl ? { imageUrl } : {}),
+    },
+    data: stringData,
+    android: highPriorityAndroid(channelId),
+    apns: highPriorityApns(),
+  };
+  const chunks = [];
+  for (let i = 0; i < list.length; i += 500) chunks.push(list.slice(i, i + 500));
+  const results = await Promise.all(
+    chunks.map((chunk) => deliver(admin, chunk, message, stringData.type || 'multicast'))
+  );
+  return mergeResults(...results);
 }
 
 /**
@@ -506,7 +556,14 @@ async function notifyResultToAllPlayers({
   resultDate,
 }) {
   const resolvedKind = detectResultKind({ kind, marketId, marketName });
+  // Open apps refetch on this signal, so the cached list must already be gone.
+  await cache.del('markets:v3');
   if (!(await isKindEnabled(resolvedKind))) {
+    publishToAudience('players', {
+      type: 'result_sync',
+      kind: resolvedKind,
+      marketId: marketId || '',
+    });
     console.warn(`[fcm] result push skipped — ${resolvedKind} notifications disabled`);
     return { sent: 0, skipped: 'disabled' };
   }
@@ -541,6 +598,28 @@ async function notifyResultToAllPlayers({
     return { sent: 0, skipped: 'duplicate' };
   }
 
+  recentResultPushes.set(dedupeKey, Date.now());
+
+  const kindLabel =
+    resolvedKind === 'starline'
+      ? 'Starline'
+      : resolvedKind === 'jackpot'
+        ? 'Jackpot'
+        : 'Market';
+  const title = `${kindLabel} Result`;
+  const body = `${name}: ${resultText}`;
+  const data = {
+    type: `${resolvedKind}_result`,
+    kind: resolvedKind,
+    marketId: marketId || '',
+    marketName: name,
+    result: resultText,
+    resultDate: resultDate || '',
+    title,
+    preview: body,
+  };
+  publishToAudience('players', data);
+
   await ensureNotificationsEnabledColumn();
   const rows = await query(
     `SELECT DISTINCT dt.token
@@ -557,29 +636,8 @@ async function notifyResultToAllPlayers({
     return { sent: 0, skipped: 'no_tokens' };
   }
 
-  const kindLabel =
-    resolvedKind === 'starline'
-      ? 'Starline'
-      : resolvedKind === 'jackpot'
-        ? 'Jackpot'
-        : 'Market';
-
-  recentResultPushes.set(dedupeKey, Date.now());
-
-  const out = await sendToTokenList({
-    tokens,
-    title: `${kindLabel} Result`,
-    body: `${name}: ${resultText}`,
-    channelId: 'results',
-    data: {
-      type: `${resolvedKind}_result`,
-      kind: resolvedKind,
-      marketId: marketId || '',
-      marketName: name,
-      result: resultText,
-      resultDate: resultDate || '',
-    },
-  });
+  const out = await sendToTokenList({ tokens, title, body, channelId: 'results', data });
+  if (!out.sent && out.failed) recentResultPushes.delete(dedupeKey);
 
   console.log(
     `[fcm] ${kindLabel} result ${name}=${resultText} → ${out.sent}/${tokens.length} devices`
@@ -619,4 +677,5 @@ module.exports = {
   notifyResultToAllPlayersAsync,
   detectResultKind,
   getFirebaseAdmin,
+  warmUpPush,
 };
