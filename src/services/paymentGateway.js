@@ -27,6 +27,9 @@ async function getDepositRuntime() {
     redirectUrl,
     merchantId: config.imb.merchantId,
     merchantUpi: String(settings.depositMerchantUpi || '').trim(),
+    merchantUpiEnabled: !!(
+      settings.depositMerchantUpiEnabled || settings.depositGateway === 'merchant_upi'
+    ),
     merchantName: settings.merchantName || 'Merchant',
     baseUrl: config.imb.baseUrl,
     mock: config.imb.mock,

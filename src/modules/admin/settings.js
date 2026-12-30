@@ -15,6 +15,7 @@ const {
   updateDepositLimits,
   updateMerchant,
   updateDepositGateway,
+  updateDepositMerchantUpi,
   updateOfflinePayment,
   updateWithdrawSettings,
   updateWithdrawGateway,
@@ -274,6 +275,51 @@ router.patch(
       }
       const settings = await withLiveGateway(await updateDepositGateway(body));
       res.json({ ok: true, settings, message: 'Payment gateway updated' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/deposit/merchant-upi',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          depositMerchantUpi: z.string().max(120).optional(),
+          depositMerchantUpiEnabled: z.boolean(),
+        })
+        .parse(req.body);
+      const { isValidUpiId } = require('../payments/merchantUpi');
+      const current = await getAppSettings();
+      const upi = String(
+        body.depositMerchantUpi != null
+          ? body.depositMerchantUpi
+          : current.depositMerchantUpi || ''
+      ).trim();
+      if (body.depositMerchantUpiEnabled && !isValidUpiId(upi)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'INVALID_UPI',
+          message: 'Enter a valid merchant UPI ID, for example name@bank',
+        });
+      }
+      const settings = await withLiveGateway(
+        await updateDepositMerchantUpi({
+          depositMerchantUpi: upi,
+          depositMerchantUpiEnabled: body.depositMerchantUpiEnabled,
+        })
+      );
+      res.json({
+        ok: true,
+        settings,
+        message: body.depositMerchantUpiEnabled
+          ? 'Users can now pay this merchant from the app'
+          : 'Merchant UPI payment turned off',
+      });
     } catch (err) {
       next(err);
     }

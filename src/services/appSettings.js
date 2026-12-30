@@ -53,6 +53,7 @@ const DEFAULTS = {
   depositApiToken: '',
   depositRedirectUrl: '',
   depositMerchantUpi: '',
+  depositMerchantUpiEnabled: false,
   withdrawGateway: 'imb',
   withdrawApiToken: '',
   withdrawPlayDays: 'Mon,Tue,Wed,Thu,Fri,Sat,Sun',
@@ -170,6 +171,9 @@ function mapRow(row) {
     depositApiToken: row.deposit_api_token || '',
     depositRedirectUrl: row.deposit_redirect_url || '',
     depositMerchantUpi: row.deposit_merchant_upi || '',
+    depositMerchantUpiEnabled:
+      !!row.deposit_merchant_upi_enabled ||
+      normalizeGateway(row.deposit_gateway) === 'merchant_upi',
     withdrawGateway: normalizeGateway(row.withdraw_gateway),
     withdrawApiToken: row.withdraw_api_token || '',
     withdrawPlayDays: normalizePlayDays(row.withdraw_play_days),
@@ -202,6 +206,7 @@ async function ensurePaymentSettingColumns() {
     ['deposit_api_token', 'VARCHAR(255) NULL'],
     ['deposit_redirect_url', 'VARCHAR(500) NULL'],
     ['deposit_merchant_upi', 'VARCHAR(120) NULL'],
+    ['deposit_merchant_upi_enabled', 'TINYINT(1) NOT NULL DEFAULT 0'],
     ['withdraw_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
     ['withdraw_api_token', 'VARCHAR(255) NULL'],
     ['withdraw_play_days', `VARCHAR(64) NOT NULL DEFAULT 'Mon,Tue,Wed,Thu,Fri,Sat,Sun'`],
@@ -452,6 +457,31 @@ async function updateDepositGateway(fields) {
       token,
       redirect: fields.depositRedirectUrl?.trim() || null,
       merchantUpi: merchantUpi || null,
+    }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
+async function updateDepositMerchantUpi(fields) {
+  await ensurePaymentSettingColumns();
+  const current = await getAppSettings();
+  const merchantUpi =
+    fields.depositMerchantUpi != null
+      ? String(fields.depositMerchantUpi).trim()
+      : current.depositMerchantUpi || '';
+  const enabled =
+    fields.depositMerchantUpiEnabled != null
+      ? !!fields.depositMerchantUpiEnabled
+      : !!current.depositMerchantUpiEnabled;
+  await query(
+    `UPDATE app_settings SET
+       deposit_merchant_upi = :merchantUpi,
+       deposit_merchant_upi_enabled = :enabled
+     WHERE id = 1`,
+    {
+      merchantUpi: merchantUpi || null,
+      enabled: enabled ? 1 : 0,
     }
   );
   await invalidateCache();
@@ -865,6 +895,7 @@ module.exports = {
   updateDepositLimits,
   updateMerchant,
   updateDepositGateway,
+  updateDepositMerchantUpi,
   updateWithdrawGateway,
   updateOfflinePayment,
   updateWithdrawSettings,

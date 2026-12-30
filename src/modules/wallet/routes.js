@@ -157,7 +157,10 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
 router.post('/deposit', requireAuth, requireRole('player'), async (req, res, next) => {
   try {
     const body = z
-      .object({ amount: z.number().positive().max(500000) })
+      .object({
+        amount: z.number().positive().max(500000),
+        payWith: z.enum(['merchant_upi', 'imb']).optional(),
+      })
       .parse(req.body);
 
     const settings = await getAppSettings();
@@ -186,8 +189,20 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
     const phone = users[0]?.phone || '9999999999';
 
     const runtime = await getDepositRuntime();
-    const merchantUpi = isMerchantUpiGateway(runtime.gateway);
-    if (merchantUpi && !isValidUpiId(runtime.merchantUpi)) {
+    const merchantEnabled =
+      !!settings.depositMerchantUpiEnabled || isMerchantUpiGateway(runtime.gateway);
+    const wantMerchant =
+      body.payWith === 'merchant_upi' ||
+      (body.payWith !== 'imb' && merchantEnabled);
+    if (body.payWith === 'merchant_upi' && !merchantEnabled) {
+      return res.status(403).json({
+        ok: false,
+        error: 'MERCHANT_UPI_DISABLED',
+        message: 'Merchant UPI payment is turned off.',
+      });
+    }
+    const merchantUpi = wantMerchant;
+    if (merchantUpi && !isValidUpiId(runtime.merchantUpi || settings.depositMerchantUpi)) {
       return res.status(503).json({
         ok: false,
         error: 'MERCHANT_UPI_MISSING',
@@ -208,7 +223,7 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       ? createMerchantUpiPayment({
           orderId,
           amount: body.amount,
-          upiId: runtime.merchantUpi,
+          upiId: runtime.merchantUpi || settings.depositMerchantUpi,
           merchantName: runtime.merchantName,
         })
       : await createPayment({
