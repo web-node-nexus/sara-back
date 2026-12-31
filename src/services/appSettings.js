@@ -21,6 +21,9 @@ const DEFAULTS = {
   disawarAutoResult: true,
   starlineAutoResult: true,
   jackpotAutoResult: true,
+  dpbossAutoResult: true,
+  personalAutoResult: true,
+  otherAutoResult: true,
   autoDepositStatus: true,
   autoDepositText: '',
   minDeposit: 200,
@@ -54,6 +57,9 @@ const DEFAULTS = {
   depositRedirectUrl: '',
   depositMerchantUpi: '',
   depositMerchantUpiEnabled: false,
+  depositGpayIntent: true,
+  depositPhonepeIntent: true,
+  depositPaytmIntent: true,
   withdrawGateway: 'imb',
   withdrawApiToken: '',
   withdrawPlayDays: 'Mon,Tue,Wed,Thu,Fri,Sat,Sun',
@@ -145,6 +151,12 @@ function mapRow(row) {
       row.starline_auto_result == null ? true : !!row.starline_auto_result,
     jackpotAutoResult:
       row.jackpot_auto_result == null ? true : !!row.jackpot_auto_result,
+    dpbossAutoResult:
+      row.dpboss_auto_result == null ? true : !!row.dpboss_auto_result,
+    personalAutoResult:
+      row.personal_auto_result == null ? true : !!row.personal_auto_result,
+    otherAutoResult:
+      row.other_auto_result == null ? true : !!row.other_auto_result,
     autoDepositStatus: row.auto_deposit_status == null ? true : !!row.auto_deposit_status,
     autoDepositText: row.auto_deposit_text || '',
     minDeposit: Number(row.min_deposit ?? 200),
@@ -174,6 +186,12 @@ function mapRow(row) {
     depositMerchantUpiEnabled:
       !!row.deposit_merchant_upi_enabled ||
       normalizeGateway(row.deposit_gateway) === 'merchant_upi',
+    depositGpayIntent:
+      row.deposit_gpay_intent == null ? true : !!row.deposit_gpay_intent,
+    depositPhonepeIntent:
+      row.deposit_phonepe_intent == null ? true : !!row.deposit_phonepe_intent,
+    depositPaytmIntent:
+      row.deposit_paytm_intent == null ? true : !!row.deposit_paytm_intent,
     withdrawGateway: normalizeGateway(row.withdraw_gateway),
     withdrawApiToken: row.withdraw_api_token || '',
     withdrawPlayDays: normalizePlayDays(row.withdraw_play_days),
@@ -200,6 +218,26 @@ async function ensureJackpotAutoColumn() {
   }
 }
 
+const RESULT_CATEGORY_AUTO_COLUMNS = [
+  ['dpboss_auto_result', 'dpbossAutoResult'],
+  ['personal_auto_result', 'personalAutoResult'],
+  ['other_auto_result', 'otherAutoResult'],
+];
+
+const ensureResultCategoryAutoColumns = memoizeSchema(async () => {
+  for (const [column] of RESULT_CATEGORY_AUTO_COLUMNS) {
+    if (await columnExists('app_settings', column)) continue;
+    try {
+      await query(
+        `ALTER TABLE app_settings
+           ADD COLUMN ${column} TINYINT(1) NOT NULL DEFAULT 1`
+      );
+    } catch (err) {
+      if (err.code !== 'ER_DUP_FIELDNAME') throw err;
+    }
+  }
+});
+
 async function ensurePaymentSettingColumns() {
   const columns = [
     ['deposit_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
@@ -207,6 +245,9 @@ async function ensurePaymentSettingColumns() {
     ['deposit_redirect_url', 'VARCHAR(500) NULL'],
     ['deposit_merchant_upi', 'VARCHAR(120) NULL'],
     ['deposit_merchant_upi_enabled', 'TINYINT(1) NOT NULL DEFAULT 0'],
+    ['deposit_gpay_intent', 'TINYINT(1) NOT NULL DEFAULT 1'],
+    ['deposit_phonepe_intent', 'TINYINT(1) NOT NULL DEFAULT 1'],
+    ['deposit_paytm_intent', 'TINYINT(1) NOT NULL DEFAULT 1'],
     ['withdraw_gateway', `VARCHAR(32) NOT NULL DEFAULT 'imb'`],
     ['withdraw_api_token', 'VARCHAR(255) NULL'],
     ['withdraw_play_days', `VARCHAR(64) NOT NULL DEFAULT 'Mon,Tue,Wed,Thu,Fri,Sat,Sun'`],
@@ -291,6 +332,11 @@ async function getAppSettings() {
     await ensureJackpotAutoColumn();
   } catch (err) {
     console.error('[settings] jackpot_auto_result column:', err.message);
+  }
+  try {
+    await ensureResultCategoryAutoColumns();
+  } catch (err) {
+    console.error('[settings] result category auto columns:', err.message);
   }
   try {
     await ensureSupportChatColumns();
@@ -400,6 +446,26 @@ async function updateAppSettings(fields) {
     sets.push('jackpot_auto_result = :jackpotAutoResult');
     params.jackpotAutoResult = fields.jackpotAutoResult ? 1 : 0;
   }
+  if (
+    fields.dpbossAutoResult !== undefined ||
+    fields.personalAutoResult !== undefined ||
+    fields.otherAutoResult !== undefined
+  ) {
+    await ensureResultCategoryAutoColumns();
+    await query(`INSERT IGNORE INTO app_settings (id) VALUES (1)`);
+  }
+  if (fields.dpbossAutoResult !== undefined) {
+    sets.push('dpboss_auto_result = :dpbossAutoResult');
+    params.dpbossAutoResult = fields.dpbossAutoResult ? 1 : 0;
+  }
+  if (fields.personalAutoResult !== undefined) {
+    sets.push('personal_auto_result = :personalAutoResult');
+    params.personalAutoResult = fields.personalAutoResult ? 1 : 0;
+  }
+  if (fields.otherAutoResult !== undefined) {
+    sets.push('other_auto_result = :otherAutoResult');
+    params.otherAutoResult = fields.otherAutoResult ? 1 : 0;
+  }
 
   if (!sets.length) return getAppSettings();
 
@@ -457,6 +523,37 @@ async function updateDepositGateway(fields) {
       token,
       redirect: fields.depositRedirectUrl?.trim() || null,
       merchantUpi: merchantUpi || null,
+    }
+  );
+  await invalidateCache();
+  return getAppSettings();
+}
+
+async function updateDepositIntents(fields) {
+  await ensurePaymentSettingColumns();
+  const current = await getAppSettings();
+  const gpay =
+    fields.depositGpayIntent != null
+      ? !!fields.depositGpayIntent
+      : current.depositGpayIntent !== false;
+  const phonepe =
+    fields.depositPhonepeIntent != null
+      ? !!fields.depositPhonepeIntent
+      : current.depositPhonepeIntent !== false;
+  const paytm =
+    fields.depositPaytmIntent != null
+      ? !!fields.depositPaytmIntent
+      : current.depositPaytmIntent !== false;
+  await query(
+    `UPDATE app_settings SET
+       deposit_gpay_intent = :gpay,
+       deposit_phonepe_intent = :phonepe,
+       deposit_paytm_intent = :paytm
+     WHERE id = 1`,
+    {
+      gpay: gpay ? 1 : 0,
+      phonepe: phonepe ? 1 : 0,
+      paytm: paytm ? 1 : 0,
     }
   );
   await invalidateCache();
@@ -879,8 +976,13 @@ function isDisawarMarket(nameOrId) {
     .includes('disawar');
 }
 
-function canAutoResultForMarket(settings, marketName, marketId) {
+function canAutoResultForMarket(settings, marketName, marketId, category) {
   if (!settings.autoResult) return false;
+  if (category === 'dpboss' && settings.dpbossAutoResult === false) return false;
+  if (category === 'personal' && settings.personalAutoResult === false) {
+    return false;
+  }
+  if (category === 'other' && settings.otherAutoResult === false) return false;
   if (isDisawarMarket(marketName) || isDisawarMarket(marketId)) {
     return settings.disawarAutoResult;
   }
@@ -896,6 +998,7 @@ module.exports = {
   updateMerchant,
   updateDepositGateway,
   updateDepositMerchantUpi,
+  updateDepositIntents,
   updateWithdrawGateway,
   updateOfflinePayment,
   updateWithdrawSettings,

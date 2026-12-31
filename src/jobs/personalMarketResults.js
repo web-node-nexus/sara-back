@@ -282,7 +282,9 @@ async function runPersonalMarketResultsOnce() {
   jobRunning = true;
   try {
     const settings = await getAppSettings();
-    if (!settings.autoResult) return { skipped: true };
+    if (!settings.autoResult || settings.personalAutoResult === false) {
+      return { skipped: true };
+    }
 
     const markets = await query(
       `SELECT id, name, open_time AS openTime, close_time AS closeTime,
@@ -308,7 +310,9 @@ async function runPersonalMarketResultsOnce() {
     const now = new Date();
     let checked = 0;
     for (const market of markets) {
-      if (!canAutoResultForMarket(settings, market.name, market.id)) continue;
+      if (!canAutoResultForMarket(settings, market.name, market.id, 'personal')) {
+        continue;
+      }
       // Website-named markets wait for scrape. Personal auto-result must not
       // declare first, or scrape would be blocked by the admin lock.
       if (websiteNames.has(normalizeMarketName(market.name))) continue;

@@ -15,6 +15,11 @@ const {
 const {
   countPendingOfflineDeposits,
 } = require('../../services/offlineDeposits');
+const {
+  PAYMENT_ORDER_JOIN,
+  UPI_DEPOSIT_SQL,
+  GATEWAY_DEPOSIT_SQL,
+} = require('../../utils/depositChannel');
 
 const router = express.Router();
 
@@ -104,7 +109,8 @@ async function moneyBreakdown(start, end) {
   const [ledgerRows, wrRows] = await Promise.all([
     query(
       `SELECT
-         COALESCE(SUM(CASE WHEN l.type = 'deposit' AND l.ref_type = 'payment_order' THEN l.amount ELSE 0 END), 0) AS gateway,
+         COALESCE(SUM(CASE WHEN ${UPI_DEPOSIT_SQL} THEN l.amount ELSE 0 END), 0) AS upi,
+         COALESCE(SUM(CASE WHEN ${GATEWAY_DEPOSIT_SQL} THEN l.amount ELSE 0 END), 0) AS gateway,
          COALESCE(SUM(CASE WHEN l.type = 'deposit' AND l.ref_type = 'welcome_bonus' THEN l.amount ELSE 0 END), 0) AS welcome,
          COALESCE(SUM(CASE WHEN l.type = 'deposit' AND (l.ref_type IS NULL OR l.ref_type NOT IN ('welcome_bonus')) THEN l.amount ELSE 0 END), 0) AS deposits,
          COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.amount > 0 AND (
@@ -123,6 +129,7 @@ async function moneyBreakdown(start, end) {
          COALESCE(SUM(CASE WHEN l.type = 'withdraw' THEN l.amount ELSE 0 END), 0) AS ledgerWithdraw,
          COALESCE(SUM(CASE WHEN l.type = 'adjust' AND l.ref_type = 'withdraw_request' AND l.amount > 0 THEN l.amount ELSE 0 END), 0) AS withdrawRefund
        FROM wallet_ledger l
+       ${PAYMENT_ORDER_JOIN}
        ${EDIT_TOTALS_JOIN}
        WHERE 1=1 ${dateSql}`,
       params
@@ -140,9 +147,10 @@ async function moneyBreakdown(start, end) {
 
   const l = ledgerRows[0] || {};
   const w = wrRows[0] || {};
+  const upi = money(l.upi);
   const gateway = money(l.gateway);
   const manually = money(l.manualCredit);
-  const addTotal = money(gateway + manually);
+  const addTotal = money(upi + gateway + manually);
   const pending = money(w.pending);
   const approved = money(w.approved);
   const rejected = money(w.rejected);
@@ -159,7 +167,7 @@ async function moneyBreakdown(start, end) {
 
   return {
     addMoney: {
-      upi: 0,
+      upi,
       gateway,
       gateways: {
         imb: gateway,

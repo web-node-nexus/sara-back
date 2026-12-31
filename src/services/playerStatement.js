@@ -295,18 +295,22 @@ function describeRow(r, ctx) {
     details.push({ label: 'Type', value: 'Manual' });
   } else {
     const isAdd = ledgerType === 'deposit' || (ledgerType === 'adjust' && signed >= 0);
+    const adminCredit =
+      String(r.refType || '') === 'admin_adjust' && signed >= 0;
     const manual = ledgerType === 'adjust' || String(r.refType || '') === 'admin_adjust';
-    title = isAdd ? 'Amount Added' : 'Admin Adjust';
+    title = adminCredit ? 'Admin Credit' : isAdd ? 'Amount Added' : 'Admin Adjust';
     badge = isAdd ? 'ADD' : 'ADJUST';
     badgeTone = isAdd ? 'add' : 'neutral';
     details.push({ label: 'Amount', value: rs(amt) });
     details.push({
       label: 'Method',
-      value: manual
-        ? 'Manual'
-        : String(r.refType || '') === 'payment_order'
-          ? 'Gateway'
-          : 'UPI',
+      value: adminCredit
+        ? 'Admin Credit'
+        : manual
+          ? 'Manual'
+          : String(r.refType || '') === 'payment_order'
+            ? 'Gateway'
+            : 'UPI',
     });
     const staff = ctx.staffNames[Number(r.refId)];
     if (String(r.refType || '') === 'admin_adjust' && staff) {
@@ -316,7 +320,10 @@ function describeRow(r, ctx) {
     const updatedTo = ctx.edits.latestByOriginal[Number(r.id)];
     if (updatedTo != null) details.push({ label: 'Updated to', value: rs(updatedTo) });
     details.push({ label: 'Status', value: signed >= 0 ? 'credit' : 'debit' });
-    details.push({ label: 'Type', value: manual ? 'Manual' : 'Auto' });
+    details.push({
+      label: 'Type',
+      value: adminCredit ? 'Admin Credit' : manual ? 'Manual' : 'Auto',
+    });
   }
 
   return {

@@ -16,6 +16,7 @@ const {
   updateMerchant,
   updateDepositGateway,
   updateDepositMerchantUpi,
+  updateDepositIntents,
   updateOfflinePayment,
   updateWithdrawSettings,
   updateWithdrawGateway,
@@ -169,6 +170,9 @@ router.patch(
           disawarAutoResult: z.boolean().optional(),
           starlineAutoResult: z.boolean().optional(),
           jackpotAutoResult: z.boolean().optional(),
+          dpbossAutoResult: z.boolean().optional(),
+          personalAutoResult: z.boolean().optional(),
+          otherAutoResult: z.boolean().optional(),
         })
         .parse(req.body);
 
@@ -319,6 +323,42 @@ router.patch(
         message: body.depositMerchantUpiEnabled
           ? 'Users can now pay this merchant from the app'
           : 'Merchant UPI payment turned off',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/deposit/intents',
+  requireAuth,
+  requireRole('admin'),
+  async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          depositGpayIntent: z.boolean().optional(),
+          depositPhonepeIntent: z.boolean().optional(),
+          depositPaytmIntent: z.boolean().optional(),
+        })
+        .parse(req.body);
+      if (
+        body.depositGpayIntent === undefined &&
+        body.depositPhonepeIntent === undefined &&
+        body.depositPaytmIntent === undefined
+      ) {
+        return res.status(400).json({
+          ok: false,
+          error: 'NO_INTENT',
+          message: 'Choose at least one UPI app to update',
+        });
+      }
+      const settings = await withLiveGateway(await updateDepositIntents(body));
+      res.json({
+        ok: true,
+        settings,
+        message: 'UPI app intents updated',
       });
     } catch (err) {
       next(err);

@@ -422,6 +422,7 @@ async function declareDueStarlineSlots(date, { isToday, nowM }) {
 async function runStarlineResultsOnce() {
   const settings = await getAppSettings();
   if (!settings.starlineAutoResult) return;
+  if (settings.otherAutoResult === false) return;
 
   const today = todayStrIST();
   const nowM = nowMinutesIST();

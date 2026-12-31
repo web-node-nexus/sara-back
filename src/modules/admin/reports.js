@@ -10,6 +10,15 @@ const {
 } = require('../../utils/istDate');
 const { parseMatkaResult } = require('../../utils/matkaResult');
 const { ADD_FUND_SQL } = require('../../utils/addFundHistory');
+const {
+  loadDpbossNameSet,
+  classifyResultCategory,
+} = require('../../utils/resultCategory');
+const {
+  isUpiDeposit,
+  PAYMENT_ORDER_JOIN,
+} = require('../../utils/depositChannel');
+const { getAppSettings } = require('../../services/appSettings');
 const { loadPlayerStatement } = require('../../services/playerStatement');
 const {
   EDIT_TOTALS_JOIN,
@@ -681,26 +690,39 @@ router.get(
         where += ' AND md.market_id = :marketId';
         params.marketId = marketId;
       }
-      const rows = await query(
-        `SELECT md.id, md.market_id AS marketId, md.market_name AS marketName,
-                md.result_date AS resultDate, md.open_time AS openTime,
-                md.close_time AS closeTime, md.scrape_timing AS scrapeTiming,
-                md.result, md.result_declared AS resultDeclared,
-                md.first_seen_at AS firstSeenAt, md.last_seen_at AS lastSeenAt,
-                md.result_updated_at AS resultUpdatedAt,
-                m.source
-         FROM market_daily md
-         LEFT JOIN markets m ON m.id = md.market_id
-         WHERE ${where}
-         ORDER BY COALESCE(md.open_time, m.open_time) IS NULL,
-                  COALESCE(md.open_time, m.open_time), md.market_name`,
-        params
-      );
-      const items = rows.map((r) => ({
-        ...r,
-        resultDeclared: Number(r.resultDeclared) === 1,
-        source: r.source || (String(r.marketId).startsWith('jackpot-') ? 'jackpot' : 'scrape'),
-      }));
+      const [rows, dpbossNames, settings] = await Promise.all([
+        query(
+          `SELECT md.id, md.market_id AS marketId, md.market_name AS marketName,
+                  md.result_date AS resultDate, md.open_time AS openTime,
+                  md.close_time AS closeTime, md.scrape_timing AS scrapeTiming,
+                  md.result, md.result_declared AS resultDeclared,
+                  md.first_seen_at AS firstSeenAt, md.last_seen_at AS lastSeenAt,
+                  md.result_updated_at AS resultUpdatedAt,
+                  m.source
+           FROM market_daily md
+           LEFT JOIN markets m ON m.id = md.market_id
+           WHERE ${where}
+           ORDER BY COALESCE(md.open_time, m.open_time) IS NULL,
+                    COALESCE(md.open_time, m.open_time), md.market_name`,
+          params
+        ),
+        loadDpbossNameSet(),
+        getAppSettings(),
+      ]);
+      const items = rows.map((r) => {
+        const source =
+          r.source ||
+          (String(r.marketId).startsWith('jackpot-') ? 'jackpot' : 'scrape');
+        return {
+          ...r,
+          resultDeclared: Number(r.resultDeclared) === 1,
+          source,
+          category: classifyResultCategory(
+            { marketId: r.marketId, marketName: r.marketName, source },
+            dpbossNames
+          ),
+        };
+      });
 
       if (!marketId) {
         const starlineRows = await query(
@@ -736,6 +758,7 @@ router.get(
             ...r,
             resultDeclared: Number(r.resultDeclared) === 1,
             source: r.source,
+            category: 'other',
           });
         }
       }
@@ -744,6 +767,12 @@ router.get(
         ok: true,
         date,
         items,
+        resultStatus: {
+          dpbossAutoResult: settings.dpbossAutoResult !== false,
+          personalAutoResult: settings.personalAutoResult !== false,
+          otherAutoResult: settings.otherAutoResult !== false,
+          autoResult: settings.autoResult !== false,
+        },
       });
     } catch (err) {
       next(err);
@@ -1197,7 +1226,7 @@ function addMoneyChannel(row) {
   const ref = String(row.refType || '').toLowerCase();
   const note = String(row.note || '').toLowerCase();
   if (row.type === 'adjust') return 'manually';
-  if (ref === 'upi' || ref === 'upi_deposit') return 'upi';
+  if (isUpiDeposit(row)) return 'upi';
   if (ref === 'payment_order' || note.includes('imb')) return 'imb';
   if (note.includes('nxt')) return 'nxt';
   if (note.includes('primexpay') || note.includes('primepay')) return 'primepay';
@@ -1258,11 +1287,13 @@ router.get(
                 l.type, l.amount, l.balance_after AS balanceAfter,
                 l.note, l.ref_type AS refType, l.ref_id AS refId,
                 l.created_at AS createdAt,
+                po.merchant_id AS merchantId,
                 COALESCE(e.delta, 0) AS editDelta,
                 COALESCE(e.editCount, 0) AS editCount,
                 e.editedAt
          FROM wallet_ledger l
          JOIN users u ON u.id = l.user_id
+         ${PAYMENT_ORDER_JOIN}
          ${EDIT_TOTALS_JOIN}
          WHERE l.created_at >= :startSql
            AND l.created_at < :endSql

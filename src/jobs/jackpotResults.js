@@ -167,6 +167,7 @@ async function declareDueJackpotSlots(date, { isToday, nowM }) {
 async function runJackpotResultsOnce() {
   const settings = await getAppSettings();
   if (settings.jackpotAutoResult === false) return;
+  if (settings.otherAutoResult === false) return;
 
   const today = todayStrIST();
   const nowM = nowMinutesIST();

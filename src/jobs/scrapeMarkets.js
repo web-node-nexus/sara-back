@@ -418,7 +418,12 @@ async function ensureDailyHistoryForMarket(market) {
 async function applyScrapedRow(row, market, appSettings, { now }) {
   const id = market.id;
   const resultVal = (row.result || '').trim() || null;
-  const allowAutoResult = canAutoResultForMarket(appSettings, market.name, id);
+  const allowAutoResult = canAutoResultForMarket(
+    appSettings,
+    market.name,
+    id,
+    'dpboss'
+  );
   const scrapedTimes = parseOpenClose(row.timing);
   const openSql =
     market.source === 'scrape'
@@ -638,7 +643,9 @@ async function applyResultUpdates(rows) {
   await ensureDeclareColumns();
   if (!catalogLoaded) await refreshCatalog();
   const appSettings = await getAppSettings();
-  if (!appSettings.autoResult) return { checked: 0, updated: 0 };
+  if (!appSettings.autoResult || appSettings.dpbossAutoResult === false) {
+    return { checked: 0, updated: 0 };
+  }
 
   const [dbMarkets, dailyByKey] = await Promise.all([loadAppMarkets(), loadRecentDaily()]);
   const byName = indexMarketsByName(dbMarkets);
@@ -652,7 +659,9 @@ async function applyResultUpdates(rows) {
     if (!market) continue;
     seenIds.add(market.id);
     checked += 1;
-    if (!canAutoResultForMarket(appSettings, market.name, market.id)) continue;
+    if (!canAutoResultForMarket(appSettings, market.name, market.id, 'dpboss')) {
+      continue;
+    }
 
     const timing = catalog.get(key)?.timing || row.timing || null;
     const { openSql, closeSql } = marketTimes(market, timing);
@@ -803,6 +812,7 @@ async function scrapeAndStore() {
   return withScrapeLock(async () => {
     const appSettings = await getAppSettings();
     if (!appSettings.autoResult) return null;
+    if (appSettings.dpbossAutoResult === false) return null;
     if (!catalogLoaded) await refreshCatalog();
     const html = await fetchHomepage();
     if (!html) return null;

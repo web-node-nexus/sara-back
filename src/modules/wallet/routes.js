@@ -315,6 +315,9 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
       imbRef: pay.imbRef,
       redirectUrl: runtime.redirectUrl,
       gateway: merchantUpi ? 'merchant_upi' : runtime.gateway,
+      gpayIntentEnabled: settings.depositGpayIntent !== false,
+      phonepeIntentEnabled: settings.depositPhonepeIntent !== false,
+      paytmIntentEnabled: settings.depositPaytmIntent !== false,
       mockAutoCredited: !merchantUpi && runtime.mock,
       status: !merchantUpi && runtime.mock ? 'paid' : 'pending',
     });

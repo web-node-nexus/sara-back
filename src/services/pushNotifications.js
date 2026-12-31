@@ -483,12 +483,33 @@ function notifyAdminActivity(recipientUserId, opts) {
 /**
  * Multicast to a list of FCM tokens (chunks of 500).
  */
+function resultNotificationCopy({ kind, marketName, result }) {
+  let title = String(marketName || 'Game').trim().toUpperCase();
+  title = title
+    .replace(/^(.+?)\s+-\s+JACKPOT$/, '$1 - JACKPOT')
+    .replace(/^(.+?)\s+JACKPOT$/, '$1 - JACKPOT')
+    .replace(/^(.+?)\s+-\s+STARLINE$/, '$1 - STARLINE')
+    .replace(/^(.+?)\s+STARLINE$/, '$1 - STARLINE');
+  if (kind === 'jackpot' && !/JACKPOT/.test(title)) {
+    title = `${title} - JACKPOT`;
+  }
+  if (kind === 'starline' && !/STARLINE/.test(title)) {
+    title = `${title} - STARLINE`;
+  }
+  return {
+    title,
+    body: String(result || '').trim(),
+  };
+}
+
 async function sendToTokenList({
   tokens,
   title,
   body,
   data = {},
   channelId = 'results',
+  androidTag,
+  threadId,
 }) {
   const admin = getFirebaseAdmin();
   if (!admin) return { sent: 0, skipped: 'no_firebase' };
@@ -502,6 +523,8 @@ async function sendToTokenList({
   }
 
   const imageUrl = imageFor(channelId);
+  const androidExtra = {};
+  if (androidTag) androidExtra.tag = String(androidTag);
   const message = {
     notification: {
       title: title || 'SARA 555',
@@ -509,8 +532,8 @@ async function sendToTokenList({
       ...(imageUrl ? { imageUrl } : {}),
     },
     data: stringData,
-    android: highPriorityAndroid(channelId),
-    apns: highPriorityApns(),
+    android: highPriorityAndroid(channelId, androidExtra),
+    apns: highPriorityApns(threadId ? { threadId: String(threadId) } : {}),
   };
   const chunks = [];
   for (let i = 0; i < list.length; i += 500) chunks.push(list.slice(i, i + 500));
@@ -606,8 +629,13 @@ async function notifyResultToAllPlayers({
       : resolvedKind === 'jackpot'
         ? 'Jackpot'
         : 'Market';
-  const title = `${kindLabel} Result`;
-  const body = `${name}: ${resultText}`;
+  const copy = resultNotificationCopy({
+    kind: resolvedKind,
+    marketName: name,
+    result: resultText,
+  });
+  const title = copy.title;
+  const body = copy.body;
   const data = {
     type: `${resolvedKind}_result`,
     kind: resolvedKind,
@@ -636,7 +664,15 @@ async function notifyResultToAllPlayers({
     return { sent: 0, skipped: 'no_tokens' };
   }
 
-  const out = await sendToTokenList({ tokens, title, body, channelId: 'results', data });
+  const out = await sendToTokenList({
+    tokens,
+    title,
+    body,
+    channelId: 'results',
+    data,
+    androidTag: `result-${marketId || name}`,
+    threadId: 'results',
+  });
   if (!out.sent && out.failed) recentResultPushes.delete(dedupeKey);
 
   console.log(

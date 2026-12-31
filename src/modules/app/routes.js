@@ -46,6 +46,9 @@ router.get('/config', async (_req, res, next) => {
             s.depositMerchantUpiEnabled || s.depositGateway === 'merchant_upi'
           ),
           imbCheckoutEnabled: s.depositGateway !== 'merchant_upi',
+          gpayIntentEnabled: s.depositGpayIntent !== false,
+          phonepeIntentEnabled: s.depositPhonepeIntent !== false,
+          paytmIntentEnabled: s.depositPaytmIntent !== false,
           offlinePaymentStatus: s.offlinePaymentStatus,
           offlineUpiId: s.offlineUpiId,
           offlineInstructions: s.offlineInstructions,
