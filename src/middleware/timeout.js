@@ -5,6 +5,7 @@ function isSlowUpload(req) {
   const url = String(req.originalUrl || req.url || '');
   return (
     url.includes('/media') ||
+    url.includes('/wallet/deposit/offline') ||
     url.includes('/how-to-play-video') ||
     url.includes('/calls') ||
     url.includes('/notifications/live') ||

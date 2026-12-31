@@ -33,6 +33,7 @@ const adminGameRatesRoutes = require('./modules/admin/gameRates');
 const adminDashboardRoutes = require('./modules/admin/dashboard');
 const notificationsRoutes = require('./modules/notifications/routes');
 const appPublicRoutes = require('./modules/app/routes');
+const websiteRoutes = require('./modules/website/routes');
 const mediaRoutes = require('./modules/media/routes');
 const devicesRoutes = require('./modules/devices/routes');
 
@@ -131,6 +132,7 @@ function createApp() {
   app.use('/api/v1/admin/staff', require('./modules/admin/staff'));
   app.use('/api/v1/admin/reports', adminReportsRoutes);
   app.use('/api/v1/admin/deposit-calls', adminDepositCallsRoutes);
+  app.use('/api/v1/admin/offline-deposits', require('./modules/admin/offlineDeposits'));
   app.use('/api/v1/admin/withdraw-calls', adminWithdrawCallsRoutes);
   app.use('/api/v1/admin/all-users-calls', adminAllUsersCallsRoutes);
   app.use('/api/v1/admin/settings', adminSettingsRoutes);
@@ -139,6 +141,7 @@ function createApp() {
   app.use('/api/v1/admin/notifications', adminNotificationsRoutes);
   app.use('/api/v1/notifications', notificationsRoutes);
   app.use('/api/v1/app', appPublicRoutes);
+  app.use('/api/v1/website', websiteRoutes);
   app.use('/api/v1/media', mediaRoutes);
   app.use('/api/v1/devices', devicesRoutes);
   app.use('/api/v1/calls', require('./modules/calls/routes'));

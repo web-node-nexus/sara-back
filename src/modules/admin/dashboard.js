@@ -12,6 +12,9 @@ const {
   istDayBounds,
   toMysqlDatetime,
 } = require('../../utils/istDate');
+const {
+  countPendingOfflineDeposits,
+} = require('../../services/offlineDeposits');
 
 const router = express.Router();
 
@@ -265,6 +268,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       todayMoney,
       lifetimeMoney,
       top,
+      pendingOfflineDepositCount,
     ] = await Promise.all([
       getAppSettings(),
       query(
@@ -282,6 +286,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       moneyBreakdown(todayStart, todayEnd),
       moneyBreakdown(null, null),
       topPerformers(dayStart, dayEnd),
+      countPendingOfflineDeposits(),
     ]);
 
     const kpi = kpiRows[0] || {};
@@ -293,6 +298,7 @@ router.get('/', requireAuth, requireRole('admin'), async (req, res, next) => {
       gameStatus: !!settings.gameStatus,
       kpi: {
         pendingWithdrawCount: Number(kpi.pendingWithdrawCount || 0),
+        pendingOfflineDepositCount: Number(pendingOfflineDepositCount || 0),
         totalUsers: Number(kpi.totalUsers || 0),
         totalWallet: money(kpi.totalWallet),
       },

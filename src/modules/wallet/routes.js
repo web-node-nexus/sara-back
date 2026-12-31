@@ -1,5 +1,8 @@
 const express = require('express');
+const path = require('path');
 const { z } = require('zod');
+const multer = require('multer');
+const { v4: uuidv4 } = require('uuid');
 const { query, withTransaction } = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const cache = require('../../config/redis');
@@ -36,8 +39,38 @@ const {
   listPaymentHistory,
 } = require('../../utils/paymentMethods');
 const { upiIntentFromLinks } = require('../../utils/upiIntent');
+const {
+  uploadDir,
+  createOfflineDepositRequest,
+  listUserOfflineDeposits,
+} = require('../../services/offlineDeposits');
 
 const router = express.Router();
+
+const offlineUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').slice(0, 12) || '.jpg';
+      cb(null, `${Date.now()}_${uuidv4()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const mime = String(file.mimetype || '').toLowerCase();
+    const name = String(file.originalname || '');
+    if (
+      mime.startsWith('image/') ||
+      mime === 'application/octet-stream' ||
+      /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(name)
+    ) {
+      return cb(null, true);
+    }
+    const err = new Error('Upload a payment screenshot image');
+    err.status = 400;
+    cb(err);
+  },
+});
 
 router.get('/', requireAuth, async (req, res, next) => {
   try {
@@ -103,7 +136,12 @@ router.get('/ledger', requireAuth, async (req, res, next) => {
       kind === 'withdraw'
         ? `, CASE WHEN lw.lastId IS NOT NULL AND l.id < lw.lastId THEN 'refunded'
                   ELSE wr.status END AS withdrawStatus,
-             wr.admin_remark AS withdrawReason`
+             wr.admin_remark AS withdrawReason,
+             wr.upi_id AS withdrawUpiId,
+             wr.account_name AS withdrawAccountName,
+             wr.account_number AS withdrawAccountNumber,
+             wr.ifsc AS withdrawIfsc,
+             wr.bank_name AS withdrawBankName`
         : '';
     const withdrawJoinSql =
       kind === 'withdraw'
@@ -284,6 +322,87 @@ router.post('/deposit', requireAuth, requireRole('player'), async (req, res, nex
     next(err);
   }
 });
+
+router.get(
+  '/deposit/offline',
+  requireAuth,
+  requireRole('player'),
+  async (req, res, next) => {
+    try {
+      const items = await listUserOfflineDeposits(req.user.id);
+      const pending = items.find((item) => item.status === 'pending') || null;
+      res.json({ ok: true, pending, items });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/deposit/offline',
+  requireAuth,
+  requireRole('player'),
+  (req, res, next) => {
+    offlineUpload.single('screenshot')(req, res, (err) => {
+      if (!err) return next();
+      err.status = err.status || 400;
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        err.message = 'Screenshot is too large. Use an image under 8 MB.';
+      }
+      next(err);
+    });
+  },
+  async (req, res, next) => {
+    try {
+      const settings = await getAppSettings();
+      if (!settings.offlinePaymentStatus) {
+        return res.status(403).json({
+          ok: false,
+          error: 'OFFLINE_DISABLED',
+          message: 'Manual UPI is currently disabled.',
+        });
+      }
+      const upiId = String(settings.offlineUpiId || '').trim();
+      if (!upiId) {
+        return res.status(503).json({
+          ok: false,
+          error: 'OFFLINE_UPI_MISSING',
+          message: 'Manual UPI ID is not configured.',
+        });
+      }
+      const amount = Number(req.body.amount);
+      const range = validateDepositAmount(settings, amount);
+      if (!range.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: 'AMOUNT_OUT_OF_RANGE',
+          message: range.message,
+        });
+      }
+      if (!req.file) {
+        return res.status(400).json({
+          ok: false,
+          error: 'NO_SCREENSHOT',
+          message: 'Choose payment screenshot',
+        });
+      }
+      const item = await createOfflineDepositRequest({
+        userId: req.user.id,
+        amount,
+        upiId,
+        file: req.file,
+        req,
+      });
+      res.status(201).json({
+        ok: true,
+        item,
+        message: 'Payment request submitted for verification',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 /** Poll deposit order — also re-checks IMB and credits if paid */
 router.get(
